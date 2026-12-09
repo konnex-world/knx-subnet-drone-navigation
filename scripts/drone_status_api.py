@@ -51,6 +51,7 @@ MINER_MODEL_NAME = os.environ.get(
     "DRONE_STATUS_MINER_MODEL_NAME", "rule-based policy (CPU mock, no LLM/VLA)"
 )
 
+HARDWARE_NA = "Hardware link backend is not deployed on testnet yet (OpenFly dashboard was GPU-only)"
 SS58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{40,60}$")
 ACTION_LABELS = {
     0: "stop", 1: "forward", 2: "turn_left", 3: "turn_right", 4: "ascend", 5: "descend",
@@ -409,10 +410,27 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, drones())
             elif path == "/api/state":
                 self._send(200, state())
+            elif path == "/api/hardware/state":
+                self._send(200, {"status": "not_available", "profiles_count": 0, "latest_profile": None,
+                                 "detail": HARDWARE_NA, "updated_at": utc_iso()})
+            elif path == "/api/hardware/profiles":
+                self._send(200, {"items": [], "count": 0, "detail": HARDWARE_NA, "updated_at": utc_iso()})
             else:
                 self._send(404, {"ok": False, "error": "not_found", "path": path})
         except Exception as e:  # noqa: BLE001
             self._send(500, {"ok": False, "error": f"{type(e).__name__}"})
+
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path.rstrip("/")
+        if path.startswith("/openfly/"):
+            path = path[len("/openfly"):]
+        # Read-only service: no outbound probes (would be an open TCP scanner) and no storage.
+        if path in ("/api/hardware/probe", "/api/hardware/profile"):
+            self._send(200, {"ok": False, "status": "not_available", "host": None, "port": None,
+                             "latency_ms": None, "error": HARDWARE_NA, "checked_at": utc_iso()})
+        else:
+            self._send(405, {"ok": False, "error": "read_only", "detail": "UE dashboard actions are not deployed"})
 
 
 def main() -> None:

@@ -167,6 +167,18 @@ class BaseNeuron(ABC):
         if self.config.neuron.disable_set_weights:
             return False
 
+        # Without a validator permit the chain rejects non-self weights
+        # (NeuronNoValidatorPermit), and bittensor 9.7 Subtensor.set_weights then retries
+        # every block forever, freezing the validator loop. Permits are recomputed each
+        # tempo from stake, so just wait for the next epoch.
+        if self.neuron_type != "MinerNeuron":
+            try:
+                if not bool(self.metagraph.validator_permit[self.uid]):
+                    bt.logging.info("No validator permit yet on this subnet; skipping set_weights.")
+                    return False
+            except Exception:  # noqa: BLE001
+                pass
+
         # Define appropriate logic for when set weights.
         return (
             (self.block - self.metagraph.last_update[self.uid])
