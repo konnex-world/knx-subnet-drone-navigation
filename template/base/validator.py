@@ -271,9 +271,26 @@ class BaseValidatorNeuron(BaseNeuron):
             uids=uint_uids,
             weights=uint_weights,
             wait_for_finalization=False,
-            wait_for_inclusion=False,
+            wait_for_inclusion=True,
             version_key=self.spec_version,
         )
+        try:
+            from template.validator import status_journal
+
+            nz = [(int(u), int(w)) for u, w in zip(uint_uids, uint_weights) if int(w) > 0]
+            status_journal.append(
+                "weights",
+                {
+                    "ok": bool(result is True),
+                    "msg": str(msg)[:500],
+                    "block": int(self.block),
+                    "validator_uid": int(self.uid),
+                    "nonzero": len(nz),
+                    "top": sorted(nz, key=lambda x: -x[1])[:10],
+                },
+            )
+        except Exception as e:  # noqa: BLE001
+            bt.logging.warning(f"weights journal failed: {e!r}")
         if result is True:
             bt.logging.info("set_weights on chain successfully!")
         else:

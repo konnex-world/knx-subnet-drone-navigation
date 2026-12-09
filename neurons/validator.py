@@ -65,4 +65,9 @@ if __name__ == "__main__":
     with Validator() as validator:
         while True:
             bt.logging.info(f"Validator running... {time.time()}")
+            # The run loop lives in a daemon thread and returns on any unhandled error.
+            # Without this check the process stayed up forever doing nothing (zombie validator).
+            if validator.thread is not None and not validator.thread.is_alive():
+                bt.logging.error("Validator run thread exited; terminating so the container restarts.")
+                raise SystemExit(1)
             time.sleep(5)

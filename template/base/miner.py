@@ -114,20 +114,25 @@ class BaseMinerNeuron(BaseNeuron):
 
         # This loop maintains the miner's operations until intentionally stopped.
         try:
+            # A miner never sets weights, so metagraph.last_update[uid] stays at the registration
+            # block forever. The template compared against it and, one epoch after registration,
+            # resynced the metagraph on every loop iteration (several RPC calls per second).
+            # Track our own last sync block instead.
+            last_sync_block = self.block
             while not self.should_exit:
-                while (
-                    self.block - self.metagraph.last_update[self.uid]
-                    < self.config.neuron.epoch_length
-                ):
+                while self.block - last_sync_block < self.config.neuron.epoch_length:
                     # Wait before checking again.
-                    time.sleep(1)
+                    time.sleep(12)
 
                     # Check if we should exit.
                     if self.should_exit:
                         break
 
                 # Sync metagraph and potentially set weights.
-                self.sync()
+                self.check_registered()
+                self.resync_metagraph()
+                self.save_state()
+                last_sync_block = self.block
                 self.step += 1
 
         # If someone intentionally stops the miner, it'll safely terminate operations.

@@ -1,0 +1,112 @@
+# Дрон-сабнет (netuid 4) на konnex-app — CPU-вариант без UE и без платных API (konnex/031, 2026-12-10).
+#
+#   - subnet-miner: эвристическая политика (rule-based по ключевым словам инструкции).
+#     Это ЯВНАЯ ЗАГЛУШКА модели: OPENAI_API_TOKEN принудительно пустой -> neurons/miner.py
+#     уходит в _rule_based_candidate (без OpenAI, без openfly-agent-7b, без GPU).
+#   - subnet-validator: синтетические раунды без UE-симулятора (OPENFLY_SYNTHETIC_UE_ENABLED=0),
+#     скоринг SCORER_MODE=hash, опрашивает все serving-аксоны netuid 4, ставит веса раз в ~100 блоков.
+#     Журнал раундов/весов: ./logs/status/{rounds,weights}.jsonl, validator.json
+#     (читает konnex-drone-status.service -> /openfly/api/* на :30443).
+#
+# Код монтируется с хоста (./neurons, ./template), образ — старый xsubnet-drone-miner:local
+# (CUDA-база, но torch не импортируется в этих режимах).
+#
+#   docker compose -f docker-compose.cpu.yml --env-file .env up -d
+#   docker compose -f docker-compose.cpu.yml logs -f --tail 50
+name: xsubnet-drone-cpu
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "3" }
+services:
+  subnet-miner:
+    image: xsubnet-drone-miner:local
+    container_name: drone-cpu-miner
+    restart: unless-stopped
+    entrypoint: []
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      OPENFLY_SUBNET_MINER_MODEL: "openai"
+      OPENAI_API_TOKEN: ""      # пусто = rule-based mock, никаких платных вызовов
+      HF_TOKEN: ""
+    command:
+      - python3
+      - neurons/miner.py
+      - --netuid
+      - "4"
+      - --subtensor.chain_endpoint
+      - ws://2.31.21.153:9945
+      - --wallet.name
+      - miner
+      - --wallet.hotkey
+      - default
+      - --axon.port
+      - "8091"
+      - --axon.external_ip
+      - 91.99.85.32
+      - --axon.external_port
+      - "8091"
+      - --logging.info
+    ports:
+      - "0.0.0.0:8091:8091"
+    mem_limit: 700m
+    cpus: 0.5
+    logging: *logging
+    volumes:
+      - ./neurons:/app/neurons:ro
+      - ./template:/app/template:ro
+      - ./logs:/app/logs:rw
+      - ./wallets:/root/.bittensor/wallets:ro
+
+  subnet-validator:
+    image: xsubnet-drone-miner:local
+    container_name: drone-cpu-validator
+    restart: unless-stopped
+    entrypoint: []
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      OPENAI_API_TOKEN: ""
+      HF_TOKEN: ""
+      OPENFLY_SYNTHETIC_UE_ENABLED: "0"
+      OPENFLY_VALIDATOR_MINER_AXON_HOST: host.docker.internal
+      SCORER_MODE: hash
+      DRONE_STATUS_DIR: /app/logs/status
+      VALIDATOR_SYNTHETIC_DEBUG: "0"   # в .env стоит 1 -> по 130 KB на раунд в logs/VALIDATOR_SYNTHETIC_DEBUG
+      KONNEX_CONTROL_PLANE_URL: http://host.docker.internal:8788
+    command:
+      - python3
+      - neurons/validator.py
+      - --netuid
+      - "4"
+      - --subtensor.chain_endpoint
+      - ws://2.31.21.153:9945
+      - --wallet.name
+      - validator
+      - --wallet.hotkey
+      - default
+      - --axon.port
+      - "9101"
+      - --neuron.validator_axon_ports
+      - "9101"
+      - --neuron.sample_size
+      - "64"
+      - --neuron.timeout
+      - "10"
+      - --neuron.forward_sleep
+      - "300"
+      - --neuron.epoch_length
+      - "100"
+      - --logging.info
+    mem_limit: 900m
+    cpus: 0.75
+    logging: *logging
+    volumes:
+      - ./neurons:/app/neurons:ro
+      - ./template:/app/template:ro
+      - ./logs:/app/logs:rw
+      - ./wallets:/root/.bittensor/wallets:ro

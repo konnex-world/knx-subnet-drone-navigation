@@ -38,6 +38,7 @@ from template.validator.synthetic_debug import (
     write_round_artifacts,
 )
 from template.validator.ue_synthetic import maybe_teleport_and_frame
+from template.validator import status_journal
 from template.utils.uids import get_random_uids
 
 _BIND_LOCAL_AXON_IPS = frozenset({"0.0.0.0", "::", "[::]"})
@@ -207,6 +208,35 @@ async def forward(self):
         )
     except Exception as e:
         bt.logging.warning(f"AI evidence publish failed: {type(e).__name__}: {e}")
+
+    try:
+        snap = status_journal.validator_snapshot(self)
+        status_journal.append(
+            "rounds",
+            {
+                "task_id": str(synapse.task_id),
+                "instruction": instruction,
+                "block": snap.get("block"),
+                "validator_uid": snap.get("uid"),
+                "ue_synthetic_ok": (ue_extra or {}).get("ue_synthetic_ok") if isinstance(ue_extra, dict) else None,
+                "queried": len(scoreboard["uids"]),
+                "answered": sum(1 for d in details if d.get("valid_json")),
+                "miners": [
+                    {
+                        "uid": int(u),
+                        "action_id": d.get("action_id"),
+                        "expected_action_id": d.get("expected_action_id"),
+                        "score": d.get("score_raw"),
+                        "reward": float(rw),
+                        "error": d.get("error"),
+                    }
+                    for u, d, rw in zip(scoreboard["uids"], details, scoreboard["rewards"])
+                ],
+            },
+        )
+        status_journal.write_snapshot({**snap, "last_round_task_id": str(synapse.task_id)})
+    except Exception as e:  # noqa: BLE001
+        bt.logging.warning(f"status journal failed: {e!r}")
 
     bt.logging.info(f"Scored responses: {rewards}")
     # Update the scores based on the rewards. You may want to define your own update_scores function for custom behavior.
