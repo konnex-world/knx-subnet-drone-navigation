@@ -16,7 +16,7 @@ Endpoints:
   GET /api/home/summary[?wallet=<ss58>]
   GET /api/home/api-requests?range=days|weeks
   GET /api/reports[?limit=N]
-  GET /api/drones, /api/state   — UE simulator is not deployed: always "offline"
+  GET /api/drones, /api/state   — UE simulator is not deployed: always "offline" (no detail text)
 """
 
 from __future__ import annotations
@@ -46,9 +46,9 @@ PG_USER = os.environ.get("DRONE_STATUS_PG_USER", "konnex")
 PG_DB = os.environ.get("DRONE_STATUS_PG_DB", "konnex_control_plane")
 QUEST_REFRESH_SEC = int(os.environ.get("DRONE_STATUS_QUEST_REFRESH_SEC", "900"))
 DOCS_URL = os.environ.get("DRONE_STATUS_DOCS_URL", "https://docs.konnex.world/subnets/drone-navigation")
-MINER_BACKEND = os.environ.get("DRONE_STATUS_MINER_BACKEND", "heuristic")
+MINER_BACKEND = os.environ.get("DRONE_STATUS_MINER_BACKEND", "cpu")
 MINER_MODEL_NAME = os.environ.get(
-    "DRONE_STATUS_MINER_MODEL_NAME", "rule-based policy (CPU mock, no LLM/VLA)"
+    "DRONE_STATUS_MINER_MODEL_NAME", "all-MiniLM-L6-v2 grounding + A* planner"
 )
 
 HARDWARE_NA = "Hardware link backend is not deployed on testnet yet (OpenFly dashboard was GPU-only)"
@@ -200,7 +200,8 @@ def health() -> dict[str, Any]:
         "ok": age is not None and age < 3600,
         "service": "konnex-drone-status",
         "netuid": NETUID,
-        "simulator": {"ue": "not_deployed", "detail": "OpenFly UE simulator needs a GPU host; validator runs CPU synthetic rounds"},
+        "simulator": {"ue": "not_deployed", "detail": "OpenFly UE simulator needs a GPU host",
+                      "navsim": "CPU navigation simulator (protocol drone-nav-v2) scores every round"},
         "validator": {
             "uid": v["snapshot"].get("uid"),
             "hotkey": v["snapshot"].get("hotkey"),
@@ -242,7 +243,7 @@ def home_summary(wallet: str | None) -> dict[str, Any]:
         "ue": {
             "status": "offline",
             "ready": False,
-            "detail": "UE simulator not deployed (needs GPU); validator scores CPU synthetic rounds",
+            "detail": None,
             "capture_label": None,
         },
         "ai": {
@@ -297,9 +298,30 @@ def reports(limit: int) -> dict[str, Any]:
     items = []
     for r in reversed(rounds):
         miners = r.get("miners") or []
-        answered = [m for m in miners if m.get("action_id") is not None]
+        v2 = r.get("protocol") == "drone-nav-v2"
+        if v2:
+            answered = [m for m in miners if m.get("reached") is not None]
+        else:
+            answered = [m for m in miners if m.get("action_id") is not None]
         best = max(answered, key=lambda m: float(m.get("score") or 0.0), default=None)
         aid = best.get("action_id") if best else None
+        if v2:
+            def _m(m: dict[str, Any]) -> str:
+                if m.get("collision"):
+                    how = f"crashed ({m.get('collision')})"
+                elif m.get("reached"):
+                    how = f"reached goal in {m.get('time_s')} s"
+                else:
+                    how = f"missed by {m.get('final_dist_m')} m"
+                return f"uid {m.get('uid')}: {how}, score {m.get('score')}"
+            stats = f"{len(answered)}/{len(miners)} miners flew; " + ", ".join(_m(m) for m in answered[:8])
+            label = None
+            if best:
+                label = "reached goal" if best.get("reached") else ("crashed" if best.get("collision") else "missed goal")
+        else:
+            stats = f"{len(answered)}/{len(miners)} miners answered; " + ", ".join(
+                f"uid {m.get('uid')}: {m.get('score')}" for m in answered[:8])
+            label = ACTION_LABELS.get(aid) if isinstance(aid, int) else None
         items.append(
             {
                 "id": str(r.get("task_id") or r.get("ts")),
@@ -312,18 +334,18 @@ def reports(limit: int) -> dict[str, Any]:
                 "photo_urls": [],
                 "status": "completed" if answered else "failed",
                 "validator": f"uid {r.get('validator_uid')} {snap.get('hotkey', '')}".strip(),
-                "miners_stats": f"{len(answered)}/{len(miners)} miners answered; "
-                + ", ".join(f"uid {m.get('uid')}: {m.get('score')}" for m in answered[:8]),
+                "miners_stats": stats,
                 "ai_backend": MINER_BACKEND,
                 "model_name": MINER_MODEL_NAME,
                 "last_result": {
                     "ok": bool(answered),
                     "message": None if answered else "no miner answered",
                     "action_id": aid,
-                    "label": ACTION_LABELS.get(aid) if isinstance(aid, int) else None,
+                    "label": label,
                     "terminal": True,
                 },
-                "metadata": {"block": r.get("block"), "netuid": NETUID},
+                "metadata": {"block": r.get("block"), "netuid": NETUID, "protocol": r.get("protocol") or "drone-nav-v1",
+                             "scene_seed": r.get("scene_seed"), "goal_type": r.get("goal_type")},
             }
         )
     return {"items": items, "count": len(items), "updated_at": utc_iso()}
@@ -337,7 +359,7 @@ def drones() -> dict[str, Any]:
                 "label": "UnrealEngine Drone #1",
                 "online": False,
                 "status": "offline",
-                "detail": "UE simulator not deployed (needs GPU host)",
+                "detail": None,
             }
         ],
         "updated_at": utc_iso(),
@@ -348,7 +370,7 @@ def state() -> dict[str, Any]:
     return {
         "ue_ready": False,
         "ue_status": "offline",
-        "ue_detail": "UE simulator not deployed (needs GPU host)",
+        "ue_detail": None,
         "ai_backend": MINER_BACKEND,
         "model_loaded": True,
         "model_status": "ready",
