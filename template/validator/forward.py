@@ -39,6 +39,7 @@ from template.validator.synthetic_debug import (
 )
 from template.validator.ue_synthetic import maybe_teleport_and_frame
 from template.validator import status_journal
+from template.validator.navsim_round import build_navsim_synapse, score_navsim_responses
 from template.utils.uids import get_random_uids
 
 _BIND_LOCAL_AXON_IPS = frozenset({"0.0.0.0", "::", "[::]"})
@@ -87,6 +88,74 @@ def _axons_for_dendrite(validator_self, miner_uids):
     return out
 
 
+def _navsim_enabled() -> bool:
+    return (os.environ.get("NAVSIM_ENABLED", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+async def _forward_navsim(self, miner_uids) -> None:
+    """Protocol drone-nav-v2: a procedural city task; every answer is flown in the CPU simulator."""
+    synapse, task = build_navsim_synapse(int(getattr(self, "step", 0)))
+    instruction = str(synapse.instruction)
+    axons = _axons_for_dendrite(self, miner_uids)
+    responses = await self.dendrite(
+        axons=axons,
+        synapse=synapse,
+        deserialize=False,
+        timeout=float(self.config.neuron.timeout),
+    )
+    t0 = time.time()
+    rewards, details = await asyncio.to_thread(score_navsim_responses, task, list(responses))
+    sim_ms = int((time.time() - t0) * 1000)
+    uids = [int(u) for u in miner_uids]
+    compact = []
+    for u, d, rw in zip(uids, details, rewards.tolist()):
+        fl = d.get("flight") or {}
+        compact.append({
+            "uid": u,
+            "score": round(float(d.get("score_raw") or 0.0), 4),
+            "reward": round(float(rw), 4),
+            "reached": fl.get("reached"),
+            "collision": fl.get("collision"),
+            "final_dist_m": fl.get("dist_to_goal"),
+            "time_s": fl.get("time_s"),
+            "path_m": fl.get("path_len"),
+            "target_ok": d.get("target_ok"),
+            "error": d.get("error"),
+        })
+    bt.logging.info("DRONE_SCOREBOARD " + json.dumps({
+        "protocol": "drone-nav-v2", "task_id": str(synapse.task_id), "instruction": instruction,
+        "target_id": task.target_id, "goal_type": task.goal_type, "sim_ms": sim_ms, "miners": compact,
+    }, ensure_ascii=False))
+    try:
+        snap = status_journal.validator_snapshot(self)
+        status_journal.append(
+            "rounds",
+            {
+                "protocol": "drone-nav-v2",
+                "task_id": str(synapse.task_id),
+                "instruction": instruction,
+                "scene_seed": task.scene.seed,
+                "target_id": task.target_id,
+                "goal_type": task.goal_type,
+                "block": snap.get("block"),
+                "validator_uid": snap.get("uid"),
+                "queried": len(uids),
+                "answered": sum(1 for d in details if d.get("valid_json")),
+                "sim_ms": sim_ms,
+                "miners": [
+                    {**c, "action_id": d.get("action_id"), "expected_action_id": None}
+                    for c, d in zip(compact, details)
+                ],
+            },
+        )
+        status_journal.write_snapshot({**snap, "last_round_task_id": str(synapse.task_id)})
+    except Exception as e:  # noqa: BLE001
+        bt.logging.warning(f"status journal failed: {e!r}")
+    bt.logging.info(f"Scored responses: {rewards}")
+    self.update_scores(rewards, miner_uids)
+    time.sleep(float(self.config.neuron.forward_sleep))
+
+
 async def forward(self):
     """
     The forward function is called by the validator every time step.
@@ -100,6 +169,9 @@ async def forward(self):
     # TODO(developer): Define how the validator selects a miner to query, how often, etc.
     # get_random_uids is an example method, but you can replace it with your own.
     miner_uids = get_random_uids(self, k=self.config.neuron.sample_size)
+    if _navsim_enabled():
+        await _forward_navsim(self, miner_uids)
+        return
     synapse, synthetic_context = build_synthetic_drone_nav_synapse(
         validator_step=int(getattr(self, "step", 0)),
     )

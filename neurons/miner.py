@@ -17,6 +17,7 @@
 # OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 # DEALINGS IN THE SOFTWARE.
 
+import asyncio
 import base64
 import json
 import os
@@ -83,6 +84,16 @@ class Miner(BaseMinerNeuron):
         bt.logging.info(f"OPENFLY_SUBNET_MINER_MODEL -> policy backend: {self._policy_backend}")
         if self._policy_backend == "openfly":
             self._ensure_openfly_local_model()
+        self._navsim_ready = False
+        if (os.environ.get("NAVSIM_PRELOAD", "1") or "1").strip() != "0":
+            try:
+                from template.navsim.grounding import Encoder
+
+                Encoder.get().encode(["warm up"])
+                self._navsim_ready = True
+                bt.logging.info("navsim: sentence encoder loaded")
+            except Exception as e:  # noqa: BLE001
+                bt.logging.error(f"navsim: encoder preload failed: {type(e).__name__}: {e}")
 
     def _openai_key(self) -> str:
         return os.environ.get("OPENAI_API_TOKEN", "").strip()
@@ -420,11 +431,29 @@ class Miner(BaseMinerNeuron):
                 ensure_ascii=False,
             )
             return synapse
-        pack = self._mine_instruction(
-            instruction=instruction,
-            synthetic_context_json=synapse.synthetic_context_json,
-            frame_jpeg_b64=synapse.frame_jpeg_b64,
-        )
+        nav_ctx = None
+        try:
+            ctx = json.loads(synapse.synthetic_context_json or "{}")
+            if isinstance(ctx, dict) and isinstance(ctx.get("navsim"), dict):
+                nav_ctx = ctx
+        except (TypeError, ValueError):
+            nav_ctx = None
+        if nav_ctx is not None:
+            from template.navsim.solver import solve
+
+            try:
+                pack = await asyncio.to_thread(solve, instruction, nav_ctx)
+            except Exception as e:  # noqa: BLE001
+                bt.logging.warning(f"navsim solve failed: {type(e).__name__}: {e}")
+                synapse.miner_error = f"navsim: {type(e).__name__}"
+                synapse.miner_response_json = json.dumps({"ok": False, "error": synapse.miner_error})
+                return synapse
+        else:
+            pack = self._mine_instruction(
+                instruction=instruction,
+                synthetic_context_json=synapse.synthetic_context_json,
+                frame_jpeg_b64=synapse.frame_jpeg_b64,
+            )
         synapse.action_id = int(pack["action_id"])
         synapse.confidence = float(pack["confidence"])
         synapse.miner_error = None

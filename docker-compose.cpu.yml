@@ -1,10 +1,12 @@
 # Дрон-сабнет (netuid 4) на konnex-app — CPU-вариант без UE и без платных API (konnex/031, 2026-12-10).
 #
-#   - subnet-miner: эвристическая политика (rule-based по ключевым словам инструкции).
-#     Это ЯВНАЯ ЗАГЛУШКА модели: OPENAI_API_TOKEN принудительно пустой -> neurons/miner.py
-#     уходит в _rule_based_candidate (без OpenAI, без openfly-agent-7b, без GPU).
-#   - subnet-validator: синтетические раунды без UE-симулятора (OPENFLY_SYNTHETIC_UE_ENABLED=0),
-#     скоринг SCORER_MODE=hash, опрашивает все serving-аксоны netuid 4, ставит веса раз в ~100 блоков.
+#   - Протокол drone-nav-v2 (template/navsim, NAVSIM_ENABLED=1 у валидатора): валидатор генерирует
+#     процедурный город и задачу на естественном языке («hover 10 m above the tallest red hotel…»),
+#     майнер находит цель (энкодер all-MiniLM-L6-v2 из ./models, CPU, 1 поток) и строит маршрут A*,
+#     валидатор пролетает каждый ответ в CPU-симуляторе (динамика, ветер, столкновения) и ставит балл
+#     по близости к скрытой цели, времени и длине пути. Без UE, без GPU, без платных API.
+#   - Старый путь v1 (rule-based action_id, SCORER_MODE=hash) остаётся при NAVSIM_ENABLED=0.
+#   - Валидатор опрашивает все serving-аксоны netuid 4, ставит веса раз в ~100 блоков.
 #     Журнал раундов/весов: ./logs/status/{rounds,weights}.jsonl, validator.json
 #     (читает konnex-drone-status.service -> /openfly/api/* на :30443).
 #
@@ -28,8 +30,11 @@ services:
         required: false
     environment:
       OPENFLY_SUBNET_MINER_MODEL: "openai"
-      OPENAI_API_TOKEN: ""      # пусто = rule-based mock, никаких платных вызовов
+      OPENAI_API_TOKEN: ""      # пусто: никаких платных вызовов (v1-путь уходит в rule-based)
       HF_TOKEN: ""
+      NAVSIM_ENCODER_DIR: /app/models/all-MiniLM-L6-v2
+      NAVSIM_TORCH_THREADS: "1"
+      OMP_NUM_THREADS: "1"
     command:
       - python3
       - neurons/miner.py
@@ -50,12 +55,13 @@ services:
       - --logging.info
     ports:
       - "0.0.0.0:8091:8091"
-    mem_limit: 700m
+    mem_limit: 1g
     cpus: 0.5
     logging: *logging
     volumes:
       - ./neurons:/app/neurons:ro
       - ./template:/app/template:ro
+      - ./models:/app/models:ro
       - ./logs:/app/logs:rw
       - ./wallets:/root/.bittensor/wallets:ro
 
@@ -78,6 +84,7 @@ services:
       DRONE_STATUS_DIR: /app/logs/status
       VALIDATOR_SYNTHETIC_DEBUG: "0"   # в .env стоит 1 -> по 130 KB на раунд в logs/VALIDATOR_SYNTHETIC_DEBUG
       KONNEX_CONTROL_PLANE_URL: http://host.docker.internal:8788
+      NAVSIM_ENABLED: "1"
     command:
       - python3
       - neurons/validator.py
@@ -96,7 +103,7 @@ services:
       - --neuron.sample_size
       - "64"
       - --neuron.timeout
-      - "10"
+      - "20"
       - --neuron.forward_sleep
       - "300"
       - --neuron.epoch_length
