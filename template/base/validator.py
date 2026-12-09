@@ -19,6 +19,8 @@
 
 
 import copy
+import os
+import time
 import numpy as np
 import asyncio
 import argparse
@@ -138,9 +140,17 @@ class BaseValidatorNeuron(BaseNeuron):
         bt.logging.info(f"Validator starting at block: {self.block}")
 
         # This loop maintains the validator's operations until intentionally stopped.
-        try:
-            while True:
+        # knx (konnex/034): a failed step (e.g. RPC timeout, MaxRetriesExceeded) is retried with
+        # exponential backoff instead of silently killing this thread. If it keeps failing the
+        # exception is re-raised: the thread dies and the main thread exits the process with code 1,
+        # so docker's `restart: unless-stopped` brings the container back.
+        max_failures = int(os.environ.get("KNX_VALIDATOR_MAX_STEP_FAILURES", "8"))
+        max_backoff = float(os.environ.get("KNX_VALIDATOR_MAX_BACKOFF", "300"))
+        failures = 0
+        while True:
+            try:
                 bt.logging.info(f"step({self.step}) block({self.block})")
+                self.last_step_at = time.time()
 
                 # Run multiple forwards concurrently.
                 self.loop.run_until_complete(self.concurrent_forward())
@@ -153,19 +163,28 @@ class BaseValidatorNeuron(BaseNeuron):
                 self.sync()
 
                 self.step += 1
+                failures = 0
 
-        # If someone intentionally stops the validator, it'll safely terminate operations.
-        except KeyboardInterrupt:
-            self.axon.stop()
-            bt.logging.success("Validator killed by keyboard interrupt.")
-            exit()
+            # If someone intentionally stops the validator, it'll safely terminate operations.
+            except KeyboardInterrupt:
+                self.axon.stop()
+                bt.logging.success("Validator killed by keyboard interrupt.")
+                exit()
 
-        # In case of unforeseen errors, the validator will log the error and continue operations.
-        except Exception as err:
-            bt.logging.error(f"Error during validation: {str(err)}")
-            bt.logging.debug(
-                str(print_exception(type(err), err, err.__traceback__))
-            )
+            except Exception as err:
+                failures += 1
+                bt.logging.error(
+                    f"Error during validation (failure {failures}/{max_failures}): {str(err)}"
+                )
+                bt.logging.debug(
+                    str(print_exception(type(err), err, err.__traceback__))
+                )
+                if failures >= max_failures:
+                    bt.logging.error("Too many consecutive step failures; run thread exits.")
+                    raise
+                delay = min(max_backoff, 10.0 * (2 ** (failures - 1)))
+                bt.logging.warning(f"Retrying step in {delay:.0f}s")
+                time.sleep(delay)
 
     def run_in_background_thread(self):
         """
