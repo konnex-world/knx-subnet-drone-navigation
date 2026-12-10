@@ -1,0 +1,16 @@
+[Unit]
+Description=XSubnet UE watchdog
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/knx-west/drone-navigation/xsubnet-template
+Environment=STACK_DIR=%h/knx-west/drone-navigation/xsubnet-template
+Environment=COMPOSE_FILE=docker-compose.validator.yml
+Environment=UE_TIMEOUT_WINDOW_SEC=900
+Environment=UE_TIMEOUT_THRESHOLD=3
+Environment=RESTART_COOLDOWN_SEC=900
+Environment=UE_HEALTH_WAIT_SEC=180
+ExecStart=/usr/bin/env bash %h/knx-west/drone-navigation/xsubnet-template/scripts/ue_watchdog.sh
+

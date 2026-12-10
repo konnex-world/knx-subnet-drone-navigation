@@ -1,0 +1,58 @@
+# Дрон-сабнет (netuid 4) на konnex-app: майнер без GPU.
+#
+# Почему это работает без видеокарты: в neurons/miner.py политика выбирается по
+# OPENFLY_SUBNET_MINER_MODEL, и в режиме "openai" это Chat Completions через urllib,
+# без PyTorch. На Lambda GPU занимал не майнер, а UE-симулятор валидатора (CitySample).
+#
+# Чего здесь нет по сравнению с docker-compose.miner.yml:
+#   - gpus: all            — на этом хосте GPU нет
+#   - ./models (15 GB)     — локальная модель openfly-agent-7b, в режиме openai не нужна,
+#                            качается из HF: IPEC-COMMUNITY/openfly-agent-7b
+#   - ./OpenFly-Platform (19 GB) — ассеты UE, нужны только валидатору
+#
+# Валидатор сюда НЕ переносится: его хоткей не зарегистрирован на netuid 4
+# ("is not registered on netuid 4"), из-за чего он и крутился в рестартах на Lambda.
+name: xsubnet-template
+services:
+  subnet-miner:
+    image: xsubnet-drone-miner:local
+    container_name: xsubnet-template-subnet-miner-1
+    restart: "no"   # включить обратно после регистрации хоткея на netuid 4
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NETUID: "${NETUID:-4}"
+      SUBTENSOR_CHAIN_ENDPOINT: "${SUBTENSOR_CHAIN_ENDPOINT:-wss://testnet-rpc1.konnex.world:39944}"
+      WALLET_NAME: "${MINER_WALLET_NAME:-miner}"
+      WALLET_HOTKEY: "${MINER_WALLET_HOTKEY:-default}"
+      MINER_AXON_PORT: "${MINER_AXON_PORT:-8091}"
+      OPENFLY_SUBNET_MINER_MODEL: "openai"
+    command:
+      - python3
+      - neurons/miner.py
+      - --netuid
+      - ${NETUID:-4}
+      - --subtensor.chain_endpoint
+      - ${SUBTENSOR_CHAIN_ENDPOINT:-wss://testnet-rpc1.konnex.world:39944}
+      - --wallet.name
+      - ${MINER_WALLET_NAME:-miner}
+      - --wallet.hotkey
+      - ${MINER_WALLET_HOTKEY:-default}
+      - --axon.port
+      - ${MINER_AXON_PORT:-8091}
+      - --logging.info
+    ports:
+      - "127.0.0.1:${MINER_AXON_PORT:-8091}:${MINER_AXON_PORT:-8091}"
+    mem_limit: 1500m
+    volumes:
+      - ./logs:/app/logs:rw
+      - ./wallets:/root/.bittensor/wallets:rw
+
+# СТАТУС 2026-10-15: контейнер подготовлен, но НЕ запущен.
+# Хоткей майнера 5Eh6P75jC9C1mo1SvLQ4jMvSs6b7mmFhm3oKxKSYpz59DWN1 отсутствует в метаграфе
+# netuid 4 (проверено запросом к цепи: 256 нейронов, нашего среди них нет). Тот же результат
+# у хоткея валидатора. На Lambda контейнер майнера выглядел живым только потому, что бежал
+# с мая и проверку регистрации проходил при старте — фактически это был зомби.
+# Запускать так, после регистрации хоткея (btcli subnets register, платное действие):
+#   docker compose -f docker-compose.miner.nogpu.yml --env-file .env up -d
