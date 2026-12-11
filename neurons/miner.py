@@ -10,7 +10,7 @@ The base miner answers with planner.solver.solve(): sentence-encoder grounding o
 compete: the validator only looks at the waypoints you return (and logs target_id).
 """
 
-from __future__ import annotations
+# no __future__ annotations: bt.Axon.attach needs real classes
 
 import os
 import sys
