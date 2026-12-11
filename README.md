@@ -85,6 +85,17 @@ python tools/osm_fetch.py --all --cache-dir osm-cache          # one Overpass re
 python tools/build_pool.py --cache-dir osm-cache --out data/districts
 ```
 
+## Subnet registration (operators)
+
+`scripts/register_subnet.py` walks through funding, `register_network`, `start_call` (only if needed),
+`burned_register` of both neurons, validator stake and `PLANNER_NETUID` in `.env`. Every step is a dry run
+unless `--go` is given:
+
+```bash
+python scripts/register_subnet.py --step plan            # lock cost, expected netuid, balances
+python scripts/register_subnet.py --step register-network --go
+```
+
 ## Tests
 
 ```bash
@@ -98,7 +109,8 @@ python -m pytest -q tests/        # pure Python, no network, no torch
   simulator and score, `astar.py` planner, `grounding.py` + `solver.py` base miner, `journal.py` status
   journal, `dry.py` chain-less HTTP mode, `wire.py` synapse fields
 - `neurons/` — miner and validator; `template/` — bittensor subnet-template base classes
-- `scripts/status_api.py` — public read-only JSON API for the site; `web/site/` — the site
+- `scripts/status_api.py` — public read-only JSON API for the site; `scripts/register_subnet.py` —
+  step-by-step on-chain registration (dry by default); `web/site/` — the site
 - `docker-compose.cpu.yml` — CPU stack (profiles `dry` and `live`)
 
 ## Data licence
