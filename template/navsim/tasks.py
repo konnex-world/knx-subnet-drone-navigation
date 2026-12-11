@@ -6,7 +6,7 @@ import random
 from dataclasses import dataclass
 from typing import Any
 
-from template.navsim.world import DIRECTIONS, Landmark, Scene, generate_scene, relation_holds
+from template.navsim.world import DIRECTIONS, Landmark, Scene, generate_scene, kind_matches, relation_holds
 
 KIND_SYNONYMS: dict[str, tuple[str, ...]] = {
     "office tower": ("office tower", "skyscraper", "high-rise office building", "business tower"),
@@ -25,6 +25,24 @@ KIND_SYNONYMS: dict[str, tuple[str, ...]] = {
     "parking lot": ("parking lot", "open-air car park", "surface parking area"),
     "plaza": ("plaza", "town square", "public square"),
     "soccer field": ("soccer field", "football pitch", "sports field"),
+    # real (OSM) districts only
+    "building": ("building",),
+    "high-rise": ("high-rise", "high-rise building", "tall tower"),
+    "office building": ("office building", "office block", "commercial office building"),
+    "house": ("house", "small house", "residential house"),
+    "university": ("university building", "college building", "campus building"),
+    "museum": ("museum", "museum building"),
+    "theatre": ("theatre", "theater", "playhouse"),
+    "train station": ("train station", "railway station", "station building"),
+    "town hall": ("town hall", "city hall"),
+    "government building": ("government building", "public administration building"),
+    "grandstand": ("grandstand", "stadium stand", "spectator stand"),
+    "tower": ("TV tower", "television tower", "telecommunication tower"),
+    "store": ("store", "shop", "retail building"),
+    "place of worship": ("place of worship", "temple"),
+    "sports field": ("sports court", "playing field", "games court"),
+    "playground": ("playground", "children's playground"),
+    "stadium grounds": ("stadium grounds", "stadium pitch area", "arena grounds"),
 }
 COLOR_SYNONYMS: dict[str, tuple[str, ...]] = {
     "red": ("red", "bright red", "brick-red"),
@@ -92,29 +110,42 @@ class Task:
                 "goal": [round(v, 2) for v in self.goal], "radius": self.radius}
 
 
+SIDE_OFFSET = 6.0
+
+
 def goal_for(target: Landmark, goal_type: str, params: dict[str, Any]) -> tuple[float, float, float]:
-    """Goal geometry is part of the public protocol (miners may use it)."""
+    """Goal geometry is part of the public protocol (miners may use it). Polygon landmarks use their
+    interior anchor point; a side goal sits SIDE_OFFSET m beyond the footprint's far edge, measured
+    from the anchor along the requested direction (for boxes this is exactly the old formula)."""
     if goal_type == "roof":
-        return (target.cx, target.cy, target.height + 0.5)
+        return (target.ax, target.ay, target.height + 0.5)
     if goal_type == "above":
-        return (target.cx, target.cy, target.height + float(params["n"]))
+        return (target.ax, target.ay, target.height + float(params["n"]))
     if goal_type == "side":
         ux, uy = DIRECTIONS[params["dir"]]
-        off = (target.sx / 2 if ux else target.sy / 2) + 6.0
-        return (target.cx + ux * off, target.cy + uy * off, float(params["a"]))
+        off = target.extent(ux, uy) + SIDE_OFFSET
+        return (target.ax + ux * off, target.ay + uy * off, float(params["a"]))
     if goal_type == "land":
-        return (target.cx, target.cy, 0.5)
+        return (target.ax, target.ay, 0.5)
     raise ValueError(goal_type)
+
+
+def _rel(scene: Scene, target: Landmark, anchor: Landmark, rel: str) -> bool:
+    cache = scene.cache.setdefault("rel", {})
+    key = (target.id, anchor.id, rel)
+    if key not in cache:
+        cache[key] = relation_holds(target, anchor, rel)
+    return cache[key]
 
 
 def matches(scene: Scene, desc: dict[str, Any]) -> list[Landmark]:
     """Landmarks satisfying a structured description (kind, color, superlative, relation+anchor)."""
-    cands = [lm for lm in scene.landmarks if lm.kind == desc["kind"]]
+    cands = [lm for lm in scene.landmarks if kind_matches(lm, desc["kind"])]
     if desc.get("color"):
         cands = [lm for lm in cands if lm.color == desc["color"]]
     if desc.get("rel"):
-        anchors = [lm for lm in scene.landmarks if lm.kind == desc["anchor_kind"]]
-        cands = [lm for lm in cands if any(relation_holds(lm, a, desc["rel"]) for a in anchors if a.id != lm.id)]
+        anchors = [lm for lm in scene.landmarks if kind_matches(lm, desc["anchor_kind"])]
+        cands = [lm for lm in cands if any(_rel(scene, lm, a, desc["rel"]) for a in anchors if a.id != lm.id)]
     if desc.get("sup") and cands:
         key = (lambda lm: lm.height)
         best = max(cands, key=key) if desc["sup"] == "tallest" else min(cands, key=key)
@@ -191,3 +222,106 @@ def make_task(seed: int) -> Task:
             return Task(scene=scene, target_id=target.id, goal_type=goal_type, params={**params, "desc": desc},
                         instruction=text, goal=goal_for(target, goal_type, params), radius=GOAL_RADIUS[goal_type])
     raise RuntimeError("could not generate a task")
+
+
+# ------------------------------------------------------------------ real (OSM) districts
+GENERIC_KINDS = ("building", "high-rise")
+GOAL_CLEARANCE = 4.5  # side / landing goals keep this much horizontal distance from any footprint
+
+
+def _goal_is_clear(scene: Scene, target: Landmark, goal_type: str, goal: tuple[float, float, float]) -> bool:
+    """Reject goals that no drone could physically reach in a dense real district: a facade point that
+    lands inside the neighbouring building, a 'land' point next to a kiosk inside the park, a goal
+    above the simulator ceiling."""
+    gx, gy, gz = goal
+    lim = scene.area_half - 5.0
+    if abs(gx) > lim or abs(gy) > lim:
+        return False
+    for lm in scene.buildings:
+        if goal_type in ("roof", "above") and lm.id == target.id:
+            continue
+        if lm.height <= 0.3:
+            continue
+        d = lm.dist_xy(gx, gy)
+        if goal_type in ("roof", "above"):
+            # something else overhanging the roof goal (another part/building taller than the goal)
+            if d <= 0.0 and lm.height >= gz - 0.5:
+                return False
+        elif d < GOAL_CLEARANCE:
+            return False
+    return True
+
+
+def _kind_counts(scene: Scene) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for lm in scene.landmarks:
+        out[lm.kind] = out.get(lm.kind, 0) + 1
+    return out
+
+
+def _scene_descriptions(scene: Scene, target: Landmark) -> list[dict[str, Any]]:
+    """Unique descriptions for a real district. Besides the tagged kind, a building may be described by
+    the derived classes "building" / "high-rise" (always true from geometry). Colour is used only when
+    OSM gave one (building:colour); untagged attributes are never invented."""
+    anchor_kinds = [k for k in _kind_counts(scene) if k != target.kind
+                    and sum(1 for lm in scene.landmarks if kind_matches(lm, k)) == 1]
+    out = [d for d in _unique_descriptions(scene, target)
+           if not d.get("rel") or d["anchor_kind"] in anchor_kinds]
+    if target.obstacle:
+        gens = ["building"] + (["high-rise"] if target.height >= 60.0 else [])
+        for g in gens:
+            variants: list[dict[str, Any]] = []
+            for sup in SUPERLATIVES:
+                for ak in anchor_kinds:
+                    for rel in RELATIONS:
+                        variants.append({"kind": g, "sup": sup, "rel": rel, "anchor_kind": ak})
+            for ak in anchor_kinds:
+                for rel in RELATIONS:
+                    variants.append({"kind": g, "rel": rel, "anchor_kind": ak})
+            if target.color:
+                variants += [{"kind": g, "color": target.color, "rel": r, "anchor_kind": ak}
+                             for ak in anchor_kinds for r in RELATIONS]
+            for v in variants:
+                m = matches(scene, v)
+                if len(m) == 1 and m[0].id == target.id:
+                    out.append(v)
+    return out
+
+
+def make_task_in_scene(scene: Scene, seed: int, prefer_typed: float = 0.85) -> Task:
+    """A task in a fixed (e.g. OSM) scene. Targets with a tagged type are preferred; goals that are not
+    physically clear are skipped. Deterministic for a given (scene, seed)."""
+    rng = random.Random(seed * 7919 + 23)
+    targets = list(scene.landmarks)
+    rng.shuffle(targets)
+    typed = [t for t in targets if t.kind not in GENERIC_KINDS]
+    generic = [t for t in targets if t.kind in GENERIC_KINDS]
+    order = typed + generic if rng.random() < prefer_typed else generic + typed
+    for target in order:
+        descs = _scene_descriptions(scene, target)
+        if not descs:
+            continue
+        rng.shuffle(descs)
+        goal_types = ["roof", "above", "side"] if target.obstacle else ["land", "above"]
+        rng.shuffle(goal_types)
+        for goal_type in goal_types:
+            params: dict[str, Any] = {}
+            if goal_type == "above":
+                params["n"] = rng.choice([5, 8, 10, 15])
+            if goal_type == "side":
+                params["dir"] = rng.choice(list(DIRECTIONS))
+                params["a"] = rng.choice([5, 8, 10, 12])
+            goal = goal_for(target, goal_type, params)
+            if not _goal_is_clear(scene, target, goal_type, goal):
+                continue
+            # prefer naming the target by its own tagged type; generic "building" phrasing otherwise
+            own = [d for d in descs if d["kind"] == target.kind]
+            pool = own if own and rng.random() < 0.7 else descs
+            rich_pool = [d for d in pool if len(d) > 1]
+            desc = (rich_pool if rich_pool and rng.random() < 0.8 else pool)[0]
+            d = render_description(desc, rng)
+            tmpl = rng.choice(TEMPLATES[goal_type])
+            text = tmpl.format(d=d, n=params.get("n"), a=params.get("a"), dir=params.get("dir"))
+            return Task(scene=scene, target_id=target.id, goal_type=goal_type, params={**params, "desc": desc},
+                        instruction=text, goal=goal, radius=GOAL_RADIUS[goal_type])
+    raise RuntimeError("could not generate a task in this scene")

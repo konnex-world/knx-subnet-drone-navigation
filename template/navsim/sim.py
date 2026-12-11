@@ -3,8 +3,9 @@
 Point-mass multirotor: the commanded waypoints are tracked by a cascaded position -> velocity
 controller (the drone brakes so it can stop at each waypoint, like a PX4/ArduPilot waypoint
 follower) with acceleration / speed limits (horizontal and vertical separately), first-order wind
-gusts and ground contact. Buildings are solid boxes; touching one is a crash. Pure numpy-free Python
-(the loop is small: <= 240 s at 20 Hz), so it costs a few ms per miner on one CPU core.
+gusts and ground contact. Buildings are solid prisms (boxes, or polygon footprints in OSM scenes);
+touching one is a crash. Pure numpy-free Python (the loop is small: <= 240 s at 20 Hz); a 10 m
+spatial hash keeps the collision test cheap with hundreds of real buildings.
 """
 
 from __future__ import annotations
@@ -14,7 +15,8 @@ import random
 from dataclasses import dataclass, field
 from typing import Any
 
-from template.navsim.world import AREA_HALF, Scene
+from template.navsim import geom
+from template.navsim.world import Scene
 
 DT = 0.05
 MAX_T = 240.0
@@ -24,6 +26,32 @@ KP, KV, BRAKE = 1.5, 2.5, 0.7  # position gain (1/s), velocity gain (1/s), share
 WP_TOL = 1.5
 DRONE_R = 0.4
 MAX_WAYPOINTS = 300
+CEILING = 200.0  # m; raised to tallest building + 50 m in scenes with skyscrapers
+CELL = 10.0  # spatial hash cell for the collision test
+
+
+def _obstacle_index(scene: Scene) -> dict[tuple[int, int], list[tuple]]:
+    """cell -> obstacles touching it (bounding box grown by DRONE_R)."""
+    key = ("sim_index", CELL)
+    if key in scene.cache:
+        return scene.cache[key]
+    idx: dict[tuple[int, int], list[tuple]] = {}
+    for lm in scene.buildings:
+        x0, x1, y0, y1, h = lm.box()
+        ob = (x0, x1, y0, y1, h, lm.poly)
+        for i in range(math.floor((x0 - DRONE_R) / CELL), math.floor((x1 + DRONE_R) / CELL) + 1):
+            for j in range(math.floor((y0 - DRONE_R) / CELL), math.floor((y1 + DRONE_R) / CELL) + 1):
+                idx.setdefault((i, j), []).append(ob)
+    scene.cache[key] = idx
+    return idx
+
+
+def _hits(idx: dict[tuple[int, int], list[tuple]], px: float, py: float, pz: float) -> bool:
+    for (x0, x1, y0, y1, h, poly) in idx.get((math.floor(px / CELL), math.floor(py / CELL)), ()):
+        if x0 - DRONE_R <= px <= x1 + DRONE_R and y0 - DRONE_R <= py <= y1 + DRONE_R and pz < h - 0.05:
+            if poly is None or geom.dist_point_poly(px, py, poly) <= DRONE_R:
+                return True
+    return False
 
 
 @dataclass
@@ -76,7 +104,9 @@ def fly(scene: Scene, waypoints: list[tuple[float, float, float]], goal: tuple[f
     px, py, pz = scene.start
     vx = vy = vz = 0.0
     wx = wy = 0.0  # wind (m/s^2 disturbance)
-    boxes = [lm.box() for lm in scene.buildings]
+    idx = _obstacle_index(scene)
+    half = scene.area_half
+    ceiling = max(CEILING, scene.max_height + 50.0)
     t = 0.0
     path = 0.0
     i = 0
@@ -109,13 +139,10 @@ def fly(scene: Scene, waypoints: list[tuple[float, float, float]], goal: tuple[f
             track.append([round(px, 2), round(py, 2), round(pz, 2)])
         if pz < 0.0:
             pz, vz = 0.0, 0.0
-        for (x0, x1, y0, y1, h) in boxes:
-            if x0 - DRONE_R <= px <= x1 + DRONE_R and y0 - DRONE_R <= py <= y1 + DRONE_R and pz < h - 0.05:
-                collision = "building"
-                break
-        if collision:
+        if _hits(idx, px, py, pz):
+            collision = "building"
             break
-        if abs(px) > AREA_HALF + 30 or abs(py) > AREA_HALF + 30 or pz > 200:
+        if abs(px) > half + 30 or abs(py) > half + 30 or pz > ceiling:
             collision = "out_of_bounds"
             break
         # finished: at last waypoint and (almost) stopped for 1 s

@@ -15,7 +15,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
-from template.navsim.world import BUILDING_KINDS, COLORS, OPEN_KINDS, Landmark, Scene, relation_holds
+from template.navsim.world import BUILDING_KINDS, COLORS, OPEN_KINDS, Landmark, Scene, kind_matches, relation_holds
 
 ENCODER_DIR = os.environ.get("NAVSIM_ENCODER_DIR", "/app/models/all-MiniLM-L6-v2")
 
@@ -38,6 +38,30 @@ KIND_GLOSS = {
     "plaza": "plaza, open town square",
     "soccer field": "soccer field, football pitch, sports ground",
 }
+# Kinds found only in real (OSM) districts; offered to the matcher only when the scene contains them,
+# so procedural scenes are grounded exactly as before.
+EXTRA_KIND_GLOSS = {
+    "building": "a building",
+    "high-rise": "high-rise, very tall building, tower",
+    "office building": "office building, commercial office block",
+    "house": "small house, family home",
+    "university": "university or college campus building",
+    "museum": "museum with exhibitions",
+    "theatre": "theatre, theater, stage for plays and concerts",
+    "train station": "train station, railway station",
+    "town hall": "town hall, city hall",
+    "government building": "government building, public administration office",
+    "grandstand": "grandstand, stadium stand with spectator seating",
+    "tower": "TV tower, television or telecommunication tower",
+    "store": "store, shop, retail building",
+    "place of worship": "place of worship, temple, mosque, synagogue",
+    "sports field": "sports court, playing field, games court",
+    "playground": "children's playground",
+    "stadium grounds": "stadium grounds, the open pitch area inside a sports stadium",
+}
+# Generic classes ("building", "high-rise") must not win over a specific kind that is merely
+# phrased with the word "building" ("school building", "high-rise office building").
+GENERIC_PENALTY = {"building": 0.25, "high-rise": 0.1, "place of worship": 0.05}
 COLOR_GLOSS = {c: c for c in COLORS}
 SUP_GLOSS = {"tallest": "the tallest, highest one", "shortest": "the shortest, lowest one"}
 GOAL_GLOSS = {
@@ -117,7 +141,8 @@ def _ngrams(words: list[str], nmax: int = 4) -> list[str]:
     return out
 
 
-def _best(enc: Encoder, phrases: list[str], gloss: dict[str, str]) -> tuple[str | None, float, str | None]:
+def _best(enc: Encoder, phrases: list[str], gloss: dict[str, str],
+          penalty: dict[str, float] | None = None) -> tuple[str | None, float, str | None]:
     if not phrases:
         return None, 0.0, None
     keys = list(gloss)
@@ -125,8 +150,20 @@ def _best(enc: Encoder, phrases: list[str], gloss: dict[str, str]) -> tuple[str 
     g = enc.encode([gloss[k] for k in keys])
     sim = p @ g.T  # [phrases, keys]
     val, idx = sim.max(dim=0)  # best phrase per key
+    if penalty:
+        val = val - enc.torch.tensor([penalty.get(k, 0.0) for k in keys], dtype=val.dtype)
     k = int(val.argmax())
-    return keys[k], float(val[k]), phrases[int(idx[k])]
+    return keys[k], float(val[k]) + (penalty or {}).get(keys[k], 0.0), phrases[int(idx[k])]
+
+
+def kind_gloss(scene: Scene) -> dict[str, str]:
+    """Base vocabulary plus the real-district kinds this scene actually contains (and the derived
+    "building" / "high-rise" classes whenever the scene has polygon footprints)."""
+    present = {lm.kind for lm in scene.landmarks}
+    if any(lm.poly for lm in scene.landmarks):
+        present |= {"building"} | ({"high-rise"} if any(kind_matches(lm, "high-rise") for lm in scene.landmarks) else set())
+    extra = {k: v for k, v in EXTRA_KIND_GLOSS.items() if k in present and k not in KIND_GLOSS}
+    return {**KIND_GLOSS, **extra} if extra else KIND_GLOSS
 
 
 STOP = {"drone", "the", "a", "an", "of", "to", "and", "its", "it", "on", "at", "in", "over", "from", "by", "up", "with"}
@@ -194,16 +231,18 @@ def ground(instruction: str, scene: Scene) -> Grounding:
     if sup_ph and sup_s >= 0.6:
         used.add(sup_ph)
     kw = [w for w in tw if w.replace("-", " ") not in used and w not in used] or tw
-    kind, kind_s, kind_ph = _best(enc, _ngrams(kw), KIND_GLOSS)
+    kg = kind_gloss(scene)
+    pen = GENERIC_PENALTY if kg is not KIND_GLOSS else None
+    kind, kind_s, kind_ph = _best(enc, _ngrams(kw), kg, pen)
     anchor_kind, anchor_s = None, 0.0
     if rel and aw:
-        anchor_kind, anchor_s, _ = _best(enc, _ngrams(aw), KIND_GLOSS)
+        anchor_kind, anchor_s, _ = _best(enc, _ngrams(aw), kg, pen)
     if color_s < COLOR_MIN_SIM or color_m < COLOR_MIN_MARGIN:
         color = None
     if sup_s < 0.6:
         sup = None
 
-    cands = [lm for lm in scene.landmarks if lm.kind == kind]
+    cands = [lm for lm in scene.landmarks if kind_matches(lm, kind)]
     relaxed = []
     if color:
         c2 = [lm for lm in cands if lm.color == color]
@@ -212,7 +251,7 @@ def ground(instruction: str, scene: Scene) -> Grounding:
         else:
             relaxed.append("color")
     if rel and anchor_kind:
-        anchors = [lm for lm in scene.landmarks if lm.kind == anchor_kind]
+        anchors = [lm for lm in scene.landmarks if kind_matches(lm, anchor_kind)]
         c2 = [lm for lm in cands if any(relation_holds(lm, a, rel) for a in anchors if a.id != lm.id)]
         if c2:
             cands = c2
@@ -245,4 +284,6 @@ def ground(instruction: str, scene: Scene) -> Grounding:
 
 
 def is_open(kind: str) -> bool:
-    return kind in OPEN_KINDS or kind not in BUILDING_KINDS
+    from template.navsim.world import EXTRA_OPEN_KINDS
+
+    return kind in OPEN_KINDS or kind in EXTRA_OPEN_KINDS or (kind not in BUILDING_KINDS and kind not in EXTRA_KIND_GLOSS)

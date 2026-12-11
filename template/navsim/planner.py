@@ -2,6 +2,8 @@
 
 Buildings taller than the cruise altitude minus a safety margin are obstacles (inflated by a
 clearance); lower ones are flown over. The grid path is pruned to line-of-sight waypoints.
+Polygon footprints (OSM scenes) are rasterized exactly: a cell is blocked when its centre is inside
+the footprint or within CLEAR of its outline. The grid spans the scene's own area_half.
 """
 
 from __future__ import annotations
@@ -9,35 +11,53 @@ from __future__ import annotations
 import heapq
 import math
 
-from template.navsim.world import AREA_HALF, Landmark, Scene
+from template.navsim import geom
+from template.navsim.world import Landmark, Scene
 
 RES = 2.0
 CLEAR = 4.0  # horizontal clearance around obstacles
 VMARGIN = 6.0  # fly at least this much above buildings we cross
 
 
+def _footprints(scene: Scene, half: float, n: int) -> dict[str, list[tuple[int, int]]]:
+    """Grid cells (inflated by CLEAR) of every building; computed once per scene."""
+    key = ("planner_cells", half, n)
+    if key in scene.cache:
+        return scene.cache[key]
+    out: dict[str, list[tuple[int, int]]] = {}
+    for lm in scene.buildings:
+        x0, x1, y0, y1, _h = lm.box()
+        i0, i1 = _idx(x0 - CLEAR, half), _idx(x1 + CLEAR, half)
+        j0, j1 = _idx(y0 - CLEAR, half), _idx(y1 + CLEAR, half)
+        cells = []
+        for i in range(max(0, i0), min(n, i1 + 1)):
+            for j in range(max(0, j0), min(n, j1 + 1)):
+                if lm.poly is None or geom.dist_point_poly(_pos(i, half), _pos(j, half), lm.poly) <= CLEAR:
+                    cells.append((i, j))
+        out[lm.id] = cells
+    scene.cache[key] = out
+    return out
+
+
 def _grid(scene: Scene, cruise: float, ignore: set[str]) -> tuple[list[list[bool]], int]:
-    n = int(2 * (AREA_HALF + 20) / RES)
+    half = scene.area_half
+    n = int(2 * (half + 20) / RES)
     occ = [[False] * n for _ in range(n)]
+    cells = _footprints(scene, half, n)
     for lm in scene.buildings:
         if lm.id in ignore or lm.height + VMARGIN <= cruise:
             continue
-        x0, x1, y0, y1, _h = lm.box()
-        i0, i1 = _idx(x0 - CLEAR, n), _idx(x1 + CLEAR, n)
-        j0, j1 = _idx(y0 - CLEAR, n), _idx(y1 + CLEAR, n)
-        for i in range(max(0, i0), min(n, i1 + 1)):
-            row = occ[i]
-            for j in range(max(0, j0), min(n, j1 + 1)):
-                row[j] = True
+        for i, j in cells[lm.id]:
+            occ[i][j] = True
     return occ, n
 
 
-def _idx(v: float, n: int) -> int:
-    return int(round((v + AREA_HALF + 20) / RES))
+def _idx(v: float, half: float) -> int:
+    return int(round((v + half + 20) / RES))
 
 
-def _pos(i: int) -> float:
-    return i * RES - (AREA_HALF + 20)
+def _pos(i: int, half: float) -> float:
+    return i * RES - (half + 20)
 
 
 def _astar(occ: list[list[bool]], n: int, s: tuple[int, int], g: tuple[int, int]) -> list[tuple[int, int]] | None:
@@ -97,13 +117,14 @@ def plan(scene: Scene, goal: tuple[float, float, float], target: Landmark | None
     gx, gy, gz = goal
     over_target = target is not None and target.obstacle and target.contains_xy(gx, gy, margin=1.0)
     tallest_needed = (target.height if over_target else 0.0)
-    for cruise in (max(20.0, gz + 3.0, tallest_needed + VMARGIN), 35.0, 50.0, 70.0, 100.0):
+    half = scene.area_half
+    for cruise in (max(20.0, gz + 3.0, tallest_needed + VMARGIN), 35.0, 50.0, 70.0, 100.0, 150.0, 200.0):
         if cruise < gz:
             continue
         ignore = {target.id} if over_target else set()
         occ, n = _grid(scene, cruise, ignore)
-        s = (_idx(sx, n), _idx(sy, n))
-        g = (_idx(gx, n), _idx(gy, n))
+        s = (_idx(sx, half), _idx(sy, half))
+        g = (_idx(gx, half), _idx(gy, half))
         if over_target:
             # the target roof itself must be clear at cruise altitude
             if target.height + 1.0 > cruise:
@@ -114,7 +135,7 @@ def plan(scene: Scene, goal: tuple[float, float, float], target: Landmark | None
         pts = _prune(occ, path)
         wps = [[sx, sy, cruise]]
         for i, j in pts[1:-1]:
-            wps.append([_pos(i), _pos(j), cruise])
+            wps.append([_pos(i, half), _pos(j, half), cruise])
         wps.append([gx, gy, cruise])
         wps.append([gx, gy, gz])
         return [[round(a, 2), round(b, 2), round(c, 2)] for a, b, c in wps]
