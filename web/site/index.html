@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Konnex Drone Planner subnet</title>
+<meta name="description" content="Konnex Drone Planner: a Bittensor-style subnet where miners turn an English instruction and a real OpenStreetMap city district into a drone flight plan, and validators score it in a simulator.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<style>
+:root{color-scheme:dark;--bg:#0d1118;--panel:#151b25;--line:#263041;--ink:#eef2f7;--mut:#9aa7b8;--acc:#36d6ff;--pink:#ff5fa2;--ok:#4ade80;--bad:#ff6b6b;--warn:#ffb347}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Segoe UI",system-ui,-apple-system,Roboto,sans-serif}
+a{color:var(--acc)}
+code,pre{font-family:ui-monospace,Consolas,"SFMono-Regular",monospace}
+code{background:#0b0f15;border-radius:5px;padding:1px 5px;font-size:.92em;color:#cfe3f5}
+.wrap{max-width:1480px;margin:0 auto;padding:18px 18px 40px}
+h1{font-weight:300;font-size:clamp(24px,3.2vw,38px);line-height:1.1;margin:0 0 8px;letter-spacing:-.01em}
+h1 b{font-weight:600;color:var(--acc)}
+.sub{color:#b9c4d2;max-width:104ch;margin:0}
+h2{font-size:16px;font-weight:600;margin:0 0 8px}
+h2 span{color:var(--mut);font-weight:400;font-size:13px}
+h3{font-size:14px;margin:12px 0 4px;color:#dbe4ef}
+section,.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:12px 14px}
+button{font:600 14px "Segoe UI",system-ui,sans-serif;min-height:38px;padding:0 13px;border-radius:9px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer;transition:background .15s,border-color .15s}
+button:hover{border-color:#3d4b63}
+button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#04121a}
+:focus-visible{outline:2px solid var(--pink);outline-offset:2px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+/* status */
+#status{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0 8px;align-items:stretch}
+.chip{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:5px 12px;display:flex;flex-direction:column;justify-content:center;min-height:50px}
+.chip small{color:var(--mut);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+.chip b{font-weight:600;font-size:15px}
+.badge{display:inline-flex;align-items:center;gap:7px;font-weight:700;font-size:13px;letter-spacing:.06em;border-radius:8px;padding:3px 10px;text-transform:uppercase;width:max-content}
+.badge i{width:8px;height:8px;border-radius:50%;background:currentColor}
+.badge.dry{background:rgba(255,179,71,.14);color:var(--warn);border:1px solid rgba(255,179,71,.5)}
+.badge.live{background:rgba(74,222,128,.13);color:var(--ok);border:1px solid rgba(74,222,128,.5)}
+.badge.demo{background:rgba(255,107,107,.12);color:var(--bad);border:1px solid rgba(255,107,107,.5)}
+#modeNote{margin:0 0 10px;color:var(--warn);font-size:14px}
+#modeNote.live{color:var(--ok)}
+#err{display:none;margin:0 0 12px;padding:10px 14px;border-radius:10px;background:rgba(255,107,107,.12);border:1px solid rgba(255,107,107,.5);color:#ffd2d2}
+#err.on{display:block}
+/* layout */
+.layout{display:grid;grid-template-columns:minmax(300px,390px) minmax(0,1fr);gap:14px;align-items:start}
+.left{display:flex;flex-direction:column;gap:14px}
+@media(max-width:1050px){.layout{grid-template-columns:minmax(0,1fr)}.right{order:-1}}
+#rlist{display:flex;flex-direction:column;gap:6px;max-height:min(66vh,720px);overflow:auto;padding-right:2px}
+.rrow{flex-shrink:0;display:block;width:100%;text-align:left;font-weight:400;font-size:13.5px;padding:8px 10px;min-height:0;line-height:1.35;border-radius:10px;background:#10151e}
+.rrow[aria-current=true]{border-color:var(--acc);background:#13222d}
+.rrow .t{display:flex;justify-content:space-between;gap:8px;color:var(--mut);font-size:12px}
+.rrow .p{font-weight:600;color:#dfe8f3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rrow .i{color:#c1ccda;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin:2px 0 4px}
+.rrow .m{display:flex;gap:6px;flex-wrap:wrap}
+.pill{display:inline-block;font-size:12px;padding:0 8px;border-radius:20px;background:#1e2633;color:#b4c0d0;white-space:nowrap}
+.pill.nf{background:rgba(255,95,95,.16);color:#ff9d9d}
+.sc-hi{color:var(--ok)}.sc-mid{color:var(--warn)}.sc-lo{color:var(--bad)}
+/* viewer */
+#view{position:relative;height:min(70vh,780px);min-height:380px;border-radius:16px;overflow:hidden;background:#9fc3e6;border:1px solid var(--line)}
+#view canvas{display:block}
+.hud{position:absolute;pointer-events:none}
+.card{background:rgba(10,14,20,.78);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border:1px solid rgba(255,255,255,.08);border-radius:12px;padding:9px 13px}
+#hudI{left:12px;top:12px;max-width:min(560px,calc(100% - 150px))}
+#hudI .q{font-size:clamp(14px,1.6vw,18px);line-height:1.35;color:#fff;font-weight:500}
+#hudI .t{font-size:12.5px;color:var(--mut);margin-top:3px}
+#hudW{right:12px;top:12px;width:92px;text-align:center;padding:8px 6px}
+#hudW .cmp{position:relative;width:62px;height:62px;margin:0 auto;border-radius:50%;border:1px solid rgba(255,255,255,.25)}
+#hudW .cmp b{position:absolute;left:50%;top:-1px;transform:translate(-50%,-50%);font-size:11px;background:#0a0e14;padding:0 3px;color:#fff}
+#hudW .arr{position:absolute;inset:0;transition:none}
+#hudW .arr:before{content:"";position:absolute;left:50%;top:9px;bottom:9px;width:2px;margin-left:-1px;background:var(--warn)}
+#hudW .arr:after{content:"";position:absolute;left:50%;top:5px;margin-left:-6px;border:6px solid transparent;border-bottom:10px solid var(--warn);border-top:0}
+#hudW .v{font-size:13px;font-weight:600;margin-top:4px}
+#hudW .l{font-size:11px;color:var(--mut)}
+.ctl{position:absolute;left:12px;bottom:12px;display:flex;gap:6px;flex-wrap:wrap;pointer-events:auto;right:150px}
+.ctl button{background:rgba(10,14,20,.78);backdrop-filter:blur(8px);border-color:rgba(255,255,255,.12)}
+.ctl button[aria-pressed=true]{background:var(--acc);color:#04121a}
+#attr{position:absolute;right:8px;bottom:6px;font-size:12px;background:rgba(255,255,255,.85);color:#222;padding:2px 7px;border-radius:6px;pointer-events:auto}
+#attr a{color:#0b5cad}
+#loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#123;font-weight:600;font-size:16px;pointer-events:none;text-align:center;padding:20px}
+.lab{position:absolute;pointer-events:none;font:600 12px "Segoe UI",system-ui,sans-serif;padding:2px 7px;border-radius:7px;white-space:nowrap;transform:translate(-50%,-130%);background:rgba(10,14,20,.82);border:1px solid rgba(255,255,255,.14)}
+.lab:after{content:"";position:absolute;left:50%;bottom:-6px;margin-left:-5px;border:5px solid transparent;border-top-color:rgba(10,14,20,.82);border-bottom:0}
+@media(max-width:700px){#view{height:62vh;min-height:360px}#hudI{max-width:calc(100% - 24px);top:8px;left:8px}#hudI .t{display:none}#hudW{top:auto;bottom:96px;right:8px;width:76px}#hudW .cmp{width:48px;height:48px}.ctl{right:8px;bottom:8px;left:8px}.ctl button{min-height:34px;padding:0 9px;font-size:13px}#attr{bottom:auto;top:auto;right:auto;left:8px;bottom:-0px;display:none}.lab{font-size:11px}}
+#legend{display:flex;flex-wrap:wrap;gap:6px 8px;margin:10px 0 0}
+#legend .lg{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:#cdd6e2;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:2px 10px;font-weight:400;min-height:30px}
+#legend button.lg[aria-pressed=true]{background:#1c2a38;border-color:var(--acc);color:#fff}
+#legend .lg i{display:inline-block;width:20px;height:5px;border-radius:3px}
+#legend .lg i.sq{width:12px;height:12px;border-radius:3px;background:rgba(255,70,70,.45);border:1px solid #ff5a5a}
+.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 12px;font-size:13.5px}
+.kv b{color:var(--mut);font-weight:400}
+.tw{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13.5px}
+th,td{text-align:left;padding:6px 9px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--mut);font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.04em;background:#121823;position:sticky;top:0}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+tbody tr[tabindex]{cursor:pointer}
+tbody tr:hover{background:#18202c}
+tbody tr[aria-selected=true]{background:#162634;outline:1px solid var(--acc);outline-offset:-1px}
+.dot{display:inline-block;width:11px;height:11px;border-radius:50%;margin-right:7px;vertical-align:-1px}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}.mut{color:var(--mut)}
+.bar{height:6px;border-radius:4px;background:#1e2633;overflow:hidden;min-width:70px}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),var(--pink))}
+.stack{display:flex;flex-direction:column;gap:14px;margin-top:14px}
+.cols3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.cols2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+@media(max-width:1000px){.cols3,.cols2{grid-template-columns:minmax(0,1fr)}}
+ul,ol{margin:6px 0;padding-left:20px;color:#cdd6e2}
+li{margin:4px 0}
+pre{margin:6px 0 0;font-size:12.5px;line-height:1.5;background:#0b0f15;border-radius:8px;padding:10px 12px;overflow:auto;color:#cfe3f5;border:1px solid #1b2431;white-space:pre}
+.pre-w{position:relative}
+.copy{position:absolute;right:6px;top:10px;min-height:28px;font-size:12px;padding:0 9px;background:#1a2230}
+.formula{font-size:13px}
+.steps{counter-reset:s;list-style:none;padding:0}
+.steps>li{counter-increment:s;position:relative;padding-left:36px;margin:12px 0}
+.steps>li:before{content:counter(s);position:absolute;left:0;top:0;width:25px;height:25px;border-radius:50%;background:var(--acc);color:#04121a;font-weight:700;text-align:center;line-height:25px;font-size:13px}
+footer{margin-top:22px;padding-top:14px;border-top:1px solid var(--line);color:var(--mut);font-size:13px;display:flex;flex-wrap:wrap;gap:6px 22px}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+ <h1>Konnex <b>Drone Planner</b> subnet</h1>
+ <p class="sub">Every round the validator gives each miner an English instruction (&ldquo;Hover 10 m above the tallest hotel north of the park. Stay out of the no-fly zones.&rdquo;) together with the map of a real city district from OpenStreetMap (or a procedural city), a take-off point, no-fly zones and a wind. The miner answers with a target building id and a list of waypoints. The validator then flies every answer in a CPU simulator and scores the flight: did the drone reach the hidden goal, did it respect the no-fly zones, how fast and how clean was the path. Below is the live feed of rounds in 3D.</p>
+</header>
+
+<div id="status" role="status" aria-live="polite" aria-label="Subnet status">
+ <div class="chip"><small>Mode</small><span id="stMode"><span class="badge demo"><i></i>loading</span></span></div>
+ <div class="chip"><small>Rounds total</small><b id="stRounds">-</b></div>
+ <div class="chip"><small>Last round</small><b id="stLast">-</b></div>
+ <div class="chip"><small>Districts in pool</small><b id="stDist">-</b></div>
+ <div class="chip"><small>Protocol</small><b id="stProto">drone-planner-v3</b></div>
+ <div class="chip" id="stValChip" hidden><small>Validator</small><b id="stVal"></b></div>
+</div>
+<p id="modeNote"></p>
+<div id="err" role="alert"></div>
+
+<div class="layout">
+ <div class="left">
+  <section aria-labelledby="hRounds">
+   <h2 id="hRounds">Rounds <span id="rcount"></span></h2>
+   <div id="rlist" role="list" aria-label="Latest rounds"></div>
+  </section>
+  <section aria-labelledby="hLb">
+   <h2 id="hLb">Leaderboard <span>EMA of scores, weights set on chain</span></h2>
+   <div class="tw"><table aria-label="Leaderboard"><thead><tr><th>#</th><th>Miner</th><th class="num">EMA</th><th class="num">Weight</th><th>Share</th></tr></thead><tbody id="lb"></tbody></table></div>
+  </section>
+ </div>
+
+ <div class="right">
+  <div id="view">
+   <div id="loading">Loading&hellip;</div>
+   <div class="hud card" id="hudI"><div class="q" id="instr"></div><div class="t" id="instrMeta"></div></div>
+   <div class="hud card" id="hudW" aria-hidden="true"><div class="cmp" id="cmp"><b>N</b><div class="arr" id="arr"></div></div><div class="v" id="windV"></div><div class="l">wind (to)</div></div>
+   <div class="ctl" role="group" aria-label="Viewer controls">
+    <button id="bPlay" aria-pressed="false">&#9654; Fly</button>
+    <button id="bFollow" aria-pressed="false">Follow</button>
+    <button id="bTop" aria-pressed="false">Top view</button>
+    <button id="bOrbit" aria-pressed="false">Orbit</button>
+    <button id="bSun" aria-pressed="false">Sunset</button>
+   </div>
+   <div id="attr" hidden>&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>, ODbL</div>
+  </div>
+  <div id="legend" aria-label="Legend"></div>
+
+  <section style="margin-top:14px" aria-labelledby="hMiners">
+   <h2 id="hMiners">Miners in this round <span id="roundTitle"></span></h2>
+   <div class="kv" id="roundKv" style="margin-bottom:10px"></div>
+   <div class="tw"><table aria-label="Miner results"><thead><tr>
+    <th>Miner</th><th>Model</th><th>Target</th><th>Reached</th><th class="num">No-fly s</th><th>Collision</th><th class="num">Flight s</th><th class="num">Score</th><th class="num">Proximity</th><th class="num">Efficiency</th><th class="num">Time</th><th class="num">Clearance</th><th>Error</th>
+   </tr></thead><tbody id="mt"></tbody></table></div>
+   <p class="mut" style="font-size:12.5px;margin:8px 0 0">Click a row (or a legend chip) to highlight that miner&rsquo;s flown track and show its waypoints.</p>
+  </section>
+ </div>
+</div>
+
+<div class="stack">
+<section id="how" aria-labelledby="hHow">
+ <h2 id="hHow">How it works</h2>
+ <div class="cols3">
+  <div>
+   <h3>Protocol drone-planner-v3</h3>
+   <p class="mut" style="margin:0">Coordinates are metres: x east, y north, z up, origin at the scene centre.</p>
+   <h3>Validator &rarr; miner</h3>
+   <ul>
+    <li><code>instruction</code>: English text (target kind, colour, superlative, relation to another building, goal type)</li>
+    <li><code>scene</code>: <code>area_half</code>, <code>landmarks[]</code> (<code>id</code>, <code>kind</code>, <code>color</code>, <code>cx cy sx sy</code>, <code>height</code>, <code>obstacle</code>, <code>poly</code>, <code>anchor</code>, <code>osm</code>), <code>source</code>, <code>attribution</code></li>
+    <li><code>start</code>: take-off point <code>[x,y,z]</code></li>
+    <li><code>constraints.no_fly[]</code>: circles or polygons, closed at every altitude</li>
+    <li><code>constraints.wind</code>: <code>vector_10m</code> (m/s, the direction it blows <em>to</em>), log height profile, gusts</li>
+   </ul>
+   <h3>Miner &rarr; validator</h3>
+   <ul>
+    <li><code>target_id</code>: id of the landmark the instruction refers to</li>
+    <li><code>goal_type</code>: <code>roof</code>, <code>above</code>, <code>side</code> or <code>land</code></li>
+    <li><code>waypoints</code>: <code>[[x,y,z], ...]</code></li>
+    <li>optional: <code>model</code>, <code>confidence</code>, <code>extra</code> (free-form debug data)</li>
+   </ul>
+   <p class="mut" style="margin:6px 0 0">The validator never trusts the stated target: it flies only your waypoints and measures where the drone ends up.</p>
+  </div>
+  <div>
+   <h3>Scoring</h3>
+<pre class="formula">score = proximity * (0.55 + 0.15*efficiency
+                         + 0.20*time
+                         + 0.10*clearance)
+
+proximity  = exp(-max(0, d - radius) / 10)
+             d = final distance to the hidden goal
+time       = reference_time / flight_time   (cap 1)
+efficiency = straight distance / flown distance
+clearance  = (min horizontal gap to buildings
+              beside the path - 1 m) / 5 m  (clip 0..1)
+
+reached cleanly         -> score >= 0.6
+any no-fly intrusion    -> x 0.1
+crash / leaving the map -> x 0.2</pre>
+   <p class="mut" style="margin:6px 0 0">A faint line in the viewer is the reference solution (an A* path around no-fly zones) used to define <code>reference_time</code>. The validator keeps an EMA of each miner&rsquo;s scores and converts it into on-chain weights.</p>
+  </div>
+  <div>
+   <h3>Anti-memorisation</h3>
+   <ul>
+    <li>Random crop window of the district, half-size 165&ndash;200 m</li>
+    <li>Random rotation and mirroring of the whole map</li>
+    <li>Shuffled landmark ids every round</li>
+    <li>Random take-off point</li>
+    <li>0&ndash;3 random no-fly zones (circles and polygons)</li>
+    <li>Random wind with a log height profile; airspeed is capped at 12 m/s, so a headwind slows the drone</li>
+    <li>Pool of real districts (OpenStreetMap footprints, heights and types) plus procedural cities</li>
+    <li>Instructions are generated from a template grammar, so each round has a fresh target, relation and goal type</li>
+   </ul>
+   <p class="mut" style="margin:6px 0 0">Roads, parks and water in the viewer are decoration from OpenStreetMap; the miner map contains building footprints, heights, types and open lots.</p>
+  </div>
+ </div>
+</section>
+
+<section id="run" aria-labelledby="hRun">
+ <h2 id="hRun">Run a miner</h2>
+ <div class="cols2">
+  <div>
+   <ol class="steps">
+    <li><b>Clone the repository</b> (branch <code>planner-subnet</code>).
+     <div class="pre-w"><pre id="cmdClone"></pre><button class="copy" data-copy="cmdClone" aria-label="Copy clone commands">Copy</button></div></li>
+    <li><b>Python 3.10+ and dependencies.</b>
+     <div class="pre-w"><pre id="cmdPip">python -m venv .venv &amp;&amp; source .venv/bin/activate
+pip install bittensor==9.7.0 torch transformers
+pip install bittensor-cli   # provides btcli</pre><button class="copy" data-copy="cmdPip" aria-label="Copy install commands">Copy</button></div></li>
+    <li><b>Download the encoder</b> used by the base miner.
+     <div class="pre-w"><pre id="cmdModel">huggingface-cli download sentence-transformers/all-MiniLM-L6-v2 \
+  --local-dir ./models/all-MiniLM-L6-v2</pre><button class="copy" data-copy="cmdModel" aria-label="Copy model download command">Copy</button></div></li>
+    <li><b>Register a hotkey</b> on the Konnex testnet with <code>btcli</code>.
+     <div class="pre-w"><pre id="cmdReg"></pre><button class="copy" data-copy="cmdReg" aria-label="Copy registration commands">Copy</button></div></li>
+   </ol>
+  </div>
+  <div>
+   <ol class="steps" start="5">
+    <li><b>Constants</b> at the top of your script:
+     <div class="pre-w"><pre id="cmdConst"></pre><button class="copy" data-copy="cmdConst" aria-label="Copy constants">Copy</button></div></li>
+    <li><b>Start the miner.</b>
+     <div class="pre-w"><pre id="cmdRun"></pre><button class="copy" data-copy="cmdRun" aria-label="Copy run command">Copy</button></div></li>
+    <li><b>Plug in your model.</b> Replace <code>solve()</code> in <code>planner/solver.py</code> with your own planner (an LLM, a graph search, anything). It receives the instruction, the scene and the constraints, and returns <code>target_id</code> plus waypoints. The validator flies only your waypoints, so a correct target with an unsafe path still scores low.</li>
+   </ol>
+   <p class="mut" id="netNote" style="margin:0"></p>
+  </div>
+ </div>
+</section>
+</div>
+
+<footer>
+ <span>Map data &copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>, licensed under the ODbL.</span>
+ <span><a href="https://testnet.konnex.world" target="_blank" rel="noopener">Konnex testnet</a></span>
+ <span><a id="repoLink" target="_blank" rel="noopener" href="https://github.com/konnex-world/knx-subnet-drone-navigation/tree/planner-subnet">Source code</a></span>
+ <span>Rounds refresh every 60 s</span>
+</footer>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.147.0/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/controls/OrbitControls.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.147.0/examples/js/utils/BufferGeometryUtils.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+bittensor==9.7.0
+numpy
+torch          # CPU build is enough: pip install torch --index-url https://download.pytorch.org/whl/cpu
+transformers>=4.40

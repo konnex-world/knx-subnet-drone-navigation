@@ -1,0 +1,128 @@
+# Drone planner subnet (protocol drone-planner-v3) — CPU stack, no GPU, no paid APIs.
+#
+# Layout next to this file (the code is mounted read-only, the image is only a Python runtime):
+#   ./neurons ./planner ./template ./scripts      code
+#   ./models/all-MiniLM-L6-v2                    sentence encoder of the base miner (88 MB, from Hugging Face)
+#   ./data/districts/*.json                      district pool (tools/build_pool.py; OSM, ODbL)
+#   ./logs/status                                validator journal, served by planner-status-api
+#   ./wallets/{planner-miner,planner-validator}  bittensor wallets (live profile only)
+#
+# Profiles
+#   (always)  planner-status-api   public JSON for the site, 127.0.0.1/docker-bridge only
+#   dry       planner-miner-dry + planner-validator-dry: rounds without a chain (mode "dry")
+#   live      planner-miner + planner-validator on netuid ${PLANNER_NETUID}
+#
+#   docker compose -f docker-compose.cpu.yml --profile dry up -d
+#   PLANNER_NETUID=<n> docker compose -f docker-compose.cpu.yml --profile live up -d   # after registration
+#   (or put PLANNER_NETUID=<n> into .env next to this file)
+#
+# PLANNER_IMAGE: any image with python 3.10+, bittensor 9.7, torch (CPU) and transformers; on konnex-app
+# the existing xsubnet-drone-miner:local is reused (nothing is built). Dockerfile in docker/ builds one.
+name: knx-drone-planner
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "3" }
+x-common: &common
+  image: ${PLANNER_IMAGE:-xsubnet-drone-miner:local}
+  restart: unless-stopped
+  entrypoint: []
+  working_dir: /app
+  logging: *logging
+  environment: &env
+    PYTHONUNBUFFERED: "1"
+    PLANNER_STATUS_DIR: /app/logs/status
+    PLANNER_DISTRICTS_DIR: /app/data/districts
+    NAVSIM_ENCODER_DIR: /app/models/all-MiniLM-L6-v2
+    NAVSIM_TORCH_THREADS: "1"
+    OMP_NUM_THREADS: "1"
+    HF_HUB_OFFLINE: "1"
+    OPENAI_API_TOKEN: ""
+    HF_TOKEN: ""
+
+services:
+  planner-status-api:
+    <<: *common
+    container_name: planner-status-api
+    command: ["python3", "scripts/status_api.py", "--host", "0.0.0.0", "--port", "8796"]
+    environment:
+      <<: *env
+      PLANNER_CORS_ORIGINS: "https://planner.testnet.konnex.world,http://localhost:8000,http://127.0.0.1:8000"
+    ports:
+      - "${PLANNER_STATUS_BIND:-172.17.0.1}:8796:8796"
+    mem_limit: 160m
+    cpus: 0.25
+    volumes:
+      - ./scripts:/app/scripts:ro
+      - ./data/districts:/app/data/districts:ro
+      - ./logs/status:/app/logs/status:ro
+
+  planner-miner-dry:
+    <<: *common
+    profiles: ["dry"]
+    container_name: planner-miner-dry
+    command: ["python3", "neurons/miner.py", "--dry.strategies", "astar:8099,ignore_nofly:8100,direct:8101"]
+    mem_limit: 1536m
+    cpus: 0.5
+    volumes:
+      - ./neurons:/app/neurons:ro
+      - ./planner:/app/planner:ro
+      - ./template:/app/template:ro
+      - ./models:/app/models:ro
+
+  planner-validator-dry:
+    <<: *common
+    profiles: ["dry"]
+    container_name: planner-validator-dry
+    depends_on: [planner-miner-dry]
+    command: ["python3", "neurons/validator.py",
+              "--dry.miners", "base=http://planner-miner-dry:8099,ignore_nofly=http://planner-miner-dry:8100,direct=http://planner-miner-dry:8101",
+              "--dry.interval", "${PLANNER_DRY_INTERVAL:-300}", "--dry.timeout", "20"]
+    mem_limit: 600m
+    cpus: 0.5
+    volumes:
+      - ./neurons:/app/neurons:ro
+      - ./planner:/app/planner:ro
+      - ./template:/app/template:ro
+      - ./data/districts:/app/data/districts:ro
+      - ./logs/status:/app/logs/status:rw
+
+  planner-miner:
+    <<: *common
+    profiles: ["live"]
+    container_name: planner-miner
+    command: ["python3", "neurons/miner.py", "--netuid", "${PLANNER_NETUID:-UNSET}",
+              "--subtensor.chain_endpoint", "${PLANNER_CHAIN:-ws://2.31.21.153:9945}",
+              "--wallet.name", "planner-miner", "--wallet.hotkey", "default",
+              "--axon.port", "8191", "--axon.external_ip", "${PLANNER_EXTERNAL_IP:-91.99.85.32}",
+              "--axon.external_port", "8191", "--logging.logging_dir", "/app/logs/neuron", "--logging.info"]
+    ports:
+      - "0.0.0.0:8191:8191"
+    mem_limit: 1536m
+    cpus: 0.5
+    volumes:
+      - ./neurons:/app/neurons:ro
+      - ./planner:/app/planner:ro
+      - ./template:/app/template:ro
+      - ./models:/app/models:ro
+      - ./logs:/app/logs:rw
+      - ./wallets:/root/.bittensor/wallets:ro
+
+  planner-validator:
+    <<: *common
+    profiles: ["live"]
+    container_name: planner-validator
+    command: ["python3", "neurons/validator.py", "--netuid", "${PLANNER_NETUID:-UNSET}",
+              "--subtensor.chain_endpoint", "${PLANNER_CHAIN:-ws://2.31.21.153:9945}",
+              "--wallet.name", "planner-validator", "--wallet.hotkey", "default",
+              "--neuron.axon_off", "--neuron.sample_size", "64", "--neuron.timeout", "20",
+              "--neuron.forward_sleep", "300", "--neuron.epoch_length", "100",
+              "--logging.logging_dir", "/app/logs/neuron", "--logging.info"]
+    mem_limit: 900m
+    cpus: 0.75
+    volumes:
+      - ./neurons:/app/neurons:ro
+      - ./planner:/app/planner:ro
+      - ./template:/app/template:ro
+      - ./data/districts:/app/data/districts:ro
+      - ./logs:/app/logs:rw
+      - ./wallets:/root/.bittensor/wallets:ro
