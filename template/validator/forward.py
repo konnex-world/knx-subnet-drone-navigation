@@ -16,6 +16,28 @@ from template.protocol import PlannerSynapse
 from template.utils.uids import get_random_uids
 
 
+_BIND_LOCAL_AXON_IPS = frozenset({"0.0.0.0", "::", "[::]"})
+
+
+def _axons_for_dendrite(self, uids):
+    """Miners on the validator's own host: bittensor maps an axon with the validator's public IP
+    to 0.0.0.0:port, which inside a container is the container itself. Route those (and 0.0.0.0 axons)
+    to PLANNER_MINER_AXON_HOST (e.g. host.docker.internal) instead."""
+    import copy
+    import os
+    fallback = (os.environ.get("PLANNER_MINER_AXON_HOST") or "").strip()
+    ext_ip = str(getattr(self.dendrite, "external_ip", "") or "").strip()
+    out = []
+    for u in uids:
+        ax = self.metagraph.axons[u]
+        ip = str(getattr(ax, "ip", "") or "").strip()
+        if fallback and (ip in _BIND_LOCAL_AXON_IPS or (ext_ip and ip == ext_ip)):
+            ax = copy.copy(ax)
+            ax.ip = fallback
+        out.append(ax)
+    return out
+
+
 def _answer(resp: typing.Any) -> tuple[dict[str, typing.Any] | None, str]:
     code = getattr(getattr(resp, "dendrite", None), "status_code", None)
     if code is not None and int(code) != 200:
@@ -56,7 +78,7 @@ async def forward(self) -> None:
     miner_uids = get_random_uids(self, k=self.config.neuron.sample_size)
     uids = [int(u) for u in miner_uids]
     syn = PlannerSynapse(**wire.request_fields(rnd.public()))
-    responses = await self.dendrite(axons=[self.metagraph.axons[u] for u in uids], synapse=syn,
+    responses = await self.dendrite(axons=_axons_for_dendrite(self, uids), synapse=syn,
                                     deserialize=False, timeout=self.config.neuron.timeout) if uids else []
     entries, rewards = [], []
     for i, (uid, resp) in enumerate(zip(uids, responses)):

@@ -6,7 +6,7 @@
 const QS=new URLSearchParams(location.search);
 const API=(QS.get('api')||'https://testnet-rpc2.konnex.world:30443/planner/api').replace(/\/+$/,'');
 const CHAIN_ENDPOINT='ws://2.31.21.153:9945';
-const NETUID=null; // set when the subnet gets registered; the live API value (summary.validator.netuid) overrides it
+const NETUID=31; // registered 2026-12-12; the live API value (summary.validator.netuid) overrides it
 const REPO_URL='https://github.com/konnex-world/knx-subnet-drone-navigation/tree/planner-subnet';
 const REFRESH_MS=60000;
 const MINER_COLORS=['#36d6ff','#ff5fa2','#ffd166','#4ade80','#b78bff','#ff9f43','#5eead4','#f87171'];

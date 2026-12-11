@@ -111,6 +111,11 @@ services:
     <<: *common
     profiles: ["live"]
     container_name: planner-validator
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      <<: *env
+      PLANNER_MINER_AXON_HOST: host.docker.internal
     command: ["python3", "neurons/validator.py", "--netuid", "${PLANNER_NETUID:-UNSET}",
               "--subtensor.chain_endpoint", "${PLANNER_CHAIN:-ws://2.31.21.153:9945}",
               "--wallet.name", "planner-validator", "--wallet.hotkey", "default",
