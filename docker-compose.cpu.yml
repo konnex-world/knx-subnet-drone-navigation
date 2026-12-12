@@ -92,11 +92,11 @@ services:
       KONNEX_CONTROL_PLANE_URL: http://host.docker.internal:8788
       NAVSIM_ENABLED: "1"
       # konnex/048: organic HTTP API (ORGANIC_API_TOKEN in env/organic.env), only via nginx :30443 /drone-organic/
-      ORGANIC_HTTP_PORT: "8796"
+      ORGANIC_HTTP_PORT: "8797"
       ORGANIC_JUDGE_MODEL: ${ORGANIC_JUDGE_MODEL:-anthropic/claude-sonnet-5.5}
       ORGANIC_MIN_SAFETY: "50"
     ports:
-      - "172.17.0.1:8796:8796"
+      - "172.17.0.1:8797:8797"
     command:
       - python3
       - neurons/validator.py
