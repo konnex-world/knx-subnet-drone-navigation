@@ -45,6 +45,11 @@ class Validator(BaseValidatorNeuron):
         bt.logging.info("load_state()")
         self.load_state()
 
+        # konnex/048: organic user commands (drone-nav-v1-macro) over HTTP, only when ORGANIC_HTTP_PORT is set
+        from template.organic.server import start_in_thread
+
+        self._organic_thread = start_in_thread(self)
+
         # TODO(developer): Anything specific to your use case you can do here
 
     async def forward(self):

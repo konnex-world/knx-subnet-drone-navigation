@@ -85,3 +85,46 @@ class DroneNavSynapse(bt.Synapse):
             "error": self.miner_error,
             "raw": str(raw),
         }
+
+
+class DroneMacroSynapse(bt.Synapse):
+    """
+    Organic user commands, protocol ``drone-nav-v1-macro`` (konnex/048). Separate synapse class, so miners that do not
+    serve it simply answer 404 and do not take part; drone-nav-v2 rounds and weights are not affected.
+
+    Validator -> miner (one request per macro move of a live command):
+      - instruction: the operator's command (natural language)
+      - task_id: command id (stable over the moves of one command)
+      - step_index / max_steps: which macro move this is
+      - frame_jpeg_b64: CURRENT forward camera frame of the drone (JPEG, ~768 px wide)
+      - ref_frame_jpeg_b64: frame at the moment the command was given (optional, step_index > 0)
+      - history_json: [{"summary", "motion_kind", "explain"}] moves already flown for this command
+      - pose_json: {"x", "y", "z", "yaw"} metres / radians (z = altitude), optional
+      - limits_json: per-move clamps and flight envelope (see template.organic.plan.default_limits)
+
+    Miner -> validator:
+      - plan_json: ONE macro move, schema in template.organic.plan (world_delta | discrete | exit | send_to_user)
+      - confidence: 0..1
+      - model: name of the policy that produced the plan (shown in the public feed)
+      - miner_error: non-empty when the miner failed
+    """
+
+    version: str = "drone-nav-v1-macro"
+    instruction: str = ""
+    task_id: str = ""
+    step_index: int = 0
+    max_steps: int = 6
+    frame_jpeg_b64: typing.Optional[str] = None
+    ref_frame_jpeg_b64: typing.Optional[str] = None
+    history_json: typing.Optional[str] = None
+    pose_json: typing.Optional[str] = None
+    limits_json: typing.Optional[str] = None
+
+    plan_json: typing.Optional[str] = None
+    confidence: typing.Optional[float] = None
+    model: typing.Optional[str] = None
+    miner_error: typing.Optional[str] = None
+
+    def deserialize(self) -> typing.Dict[str, typing.Any]:
+        return {"plan_json": self.plan_json, "confidence": self.confidence, "model": self.model,
+                "error": self.miner_error}

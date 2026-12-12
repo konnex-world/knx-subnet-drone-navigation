@@ -38,7 +38,7 @@ from template.openfly_policy_io import (
     normalize_user_instruction,
     structured_explain_discrete,
 )
-from template.protocol import ACTION_LABELS, ALLOWED_ACTION_IDS
+from template.protocol import ACTION_LABELS, ALLOWED_ACTION_IDS, DroneMacroSynapse
 
 
 def _env_int(name: str, default: int) -> int:
@@ -82,10 +82,13 @@ class Miner(BaseMinerNeuron):
         self._openfly_get_action = None
         self._openfly_load_error: str | None = None
         bt.logging.info(f"OPENFLY_SUBNET_MINER_MODEL -> policy backend: {self._policy_backend}")
-        if self._policy_backend == "openfly":
+        # DRONE_MINER_MODE=macro_only: a light miner that serves only organic DroneMacroSynapse (no navsim encoder)
+        self._macro_only = (os.environ.get("DRONE_MINER_MODE", "") or "").strip().lower() == "macro_only"
+        self._setup_macro()
+        if self._policy_backend == "openfly" and not self._macro_only:
             self._ensure_openfly_local_model()
         self._navsim_ready = False
-        if (os.environ.get("NAVSIM_PRELOAD", "1") or "1").strip() != "0":
+        if (os.environ.get("NAVSIM_PRELOAD", "1") or "1").strip() != "0" and not self._macro_only:
             try:
                 from template.navsim.grounding import Encoder
 
@@ -418,10 +421,118 @@ class Miner(BaseMinerNeuron):
             instruction, synthetic_context_json, frame_jpeg_b64
         )
 
+    # ------------------------------------------------------------------ organic: drone-nav-v1-macro (konnex/048)
+
+    def _setup_macro(self) -> None:
+        """Serve DroneMacroSynapse when a vision LLM is configured (OPENROUTER_API_KEY + ORGANIC_MINER_MODEL)."""
+        self._macro_model = (os.environ.get("ORGANIC_MINER_MODEL", "") or "").strip()
+        self._macro_calls: list[float] = []
+        self._macro_day = ("", 0)
+        enabled = (os.environ.get("ORGANIC_MINER_ENABLED", "1") or "1").strip() != "0"
+        if not enabled or not os.environ.get("OPENROUTER_API_KEY", "").strip() or not self._macro_model:
+            bt.logging.info("organic macro synapse: off (no OPENROUTER_API_KEY / ORGANIC_MINER_MODEL)")
+            return
+        allowed = os.environ.get("ORGANIC_ALLOWED_VALIDATORS", "")
+        self._macro_allowed = {h.strip() for h in allowed.split(",") if h.strip()}
+        self.axon.attach(
+            forward_fn=self.forward_macro,
+            blacklist_fn=self.blacklist_macro,
+            priority_fn=self.priority_macro,
+        )
+        bt.logging.info(f"organic macro synapse: on, model={self._macro_model}, "
+                        f"allowed validators={sorted(self._macro_allowed) or 'any registered'}")
+
+    def _macro_rate_ok(self) -> tuple[bool, str]:
+        now = time.time()
+        per_min = _env_int("ORGANIC_MINER_MAX_PER_MIN", 30)
+        per_day = _env_int("ORGANIC_MINER_MAX_PER_DAY", 1500)
+        self._macro_calls = [t for t in self._macro_calls if now - t < 60]
+        if len(self._macro_calls) >= per_min:
+            return False, "rate limit (per minute)"
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        d, n = self._macro_day
+        if d != day:
+            d, n = day, 0
+        if n >= per_day:
+            return False, "rate limit (per day)"
+        self._macro_calls.append(now)
+        self._macro_day = (d, n + 1)
+        return True, ""
+
+    async def forward_macro(self, synapse: DroneMacroSynapse) -> DroneMacroSynapse:
+        from template.organic import llm
+
+        t0 = time.time()
+        synapse.model = self._macro_model
+        ok, why = self._macro_rate_ok()
+        if not ok:
+            synapse.miner_error = why
+            return synapse
+        if not synapse.frame_jpeg_b64 or not str(synapse.instruction or "").strip():
+            synapse.miner_error = "frame and instruction are required"
+            return synapse
+
+        def _loads(raw, default):
+            try:
+                v = json.loads(raw) if raw else default
+                return v if isinstance(v, type(default)) else default
+            except (TypeError, ValueError):
+                return default
+
+        try:
+            plan, meta = await asyncio.to_thread(
+                llm.miner_plan,
+                str(synapse.instruction),
+                synapse.frame_jpeg_b64,
+                model=self._macro_model,
+                history=_loads(synapse.history_json, []),
+                pose=_loads(synapse.pose_json, {}) or None,
+                step_index=int(synapse.step_index or 0),
+                max_steps=int(synapse.max_steps or 6),
+                limits=_loads(synapse.limits_json, {}) or None,
+                ref_frame_b64=synapse.ref_frame_jpeg_b64,
+                timeout=float(os.environ.get("ORGANIC_MINER_LLM_TIMEOUT_S", "20")),
+            )
+        except Exception as e:  # noqa: BLE001
+            synapse.miner_error = f"{type(e).__name__}: {str(e)[:200]}"
+            bt.logging.warning(f"DRONE_MACRO task={synapse.task_id} failed: {synapse.miner_error}")
+            return synapse
+        d = plan.to_dict()
+        d["llm_ms"] = meta.get("latency_ms")
+        synapse.plan_json = json.dumps(d, ensure_ascii=False)
+        synapse.confidence = float(plan.confidence)
+        synapse.miner_error = None
+        bt.logging.info(f"DRONE_MACRO task={synapse.task_id} step={synapse.step_index} {plan.summary()} "
+                        f"conf={plan.confidence:.2f} {int((time.time() - t0) * 1000)} ms")
+        return synapse
+
+    async def blacklist_macro(self, synapse: DroneMacroSynapse) -> typing.Tuple[bool, str]:
+        hk = getattr(getattr(synapse, "dendrite", None), "hotkey", None)
+        if not hk:
+            return True, "Missing dendrite or hotkey"
+        if self._macro_allowed:
+            return (False, "allowed validator") if hk in self._macro_allowed else (True, "not an allowed validator")
+        if hk not in self.metagraph.hotkeys:
+            return True, "Unrecognized hotkey"
+        uid = self.metagraph.hotkeys.index(hk)
+        if not self.metagraph.validator_permit[uid]:
+            return True, "Non-validator hotkey"
+        return False, "Hotkey recognized!"
+
+    async def priority_macro(self, synapse: DroneMacroSynapse) -> float:
+        hk = getattr(getattr(synapse, "dendrite", None), "hotkey", None)
+        if not hk or hk not in self.metagraph.hotkeys:
+            return 0.0
+        return float(self.metagraph.S[self.metagraph.hotkeys.index(hk)])
+
     async def forward(
         self, synapse: template.protocol.DroneNavSynapse
     ) -> template.protocol.DroneNavSynapse:
         instruction = str(synapse.instruction or "").strip()
+        if getattr(self, "_macro_only", False):
+            synapse.miner_error = "macro-only miner: serves DroneMacroSynapse (drone-nav-v1-macro) only"
+            synapse.miner_response_json = json.dumps({"ok": False, "error": synapse.miner_error})
+            return synapse
         if not instruction:
             synapse.miner_error = "empty instruction"
             synapse.action_id = None

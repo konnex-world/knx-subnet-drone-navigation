@@ -1,0 +1,329 @@
+"""Validator-side organic HTTP API of protocol drone-nav-v1-macro (konnex/048).
+
+Runs in a daemon thread of the validator process (own asyncio loop, own dendrite with the validator hotkey) when
+``ORGANIC_HTTP_PORT`` is set. The v2 rounds and set_weights of the main loop are untouched; organic answers are only
+journaled (``logs/status/organic.jsonl``), not scored into weights (that is the next step).
+
+Endpoints (``Authorization: Bearer $ORGANIC_API_TOKEN``):
+  GET  /organic/health
+  POST /organic/step   one macro move: query miners -> hard safety rules -> LLM judge -> winner
+  POST /organic/audit  proof-of-execution verdict for a finished command (first vs last frame + move log)
+
+Exposed only through nginx :30443 ``/drone-organic/`` on konnex-app; the container port is bound to 172.17.0.1.
+
+Selection rule (also in the public docs):
+  1. a plan must parse and pass the hard rules (floor / ceiling / flight area) - otherwise rejected
+  2. the judge LLM scores every surviving plan 0-100 (overall, safety, task_match, speed) on the same frame
+  3. winner = judge's best_index if its safety >= ORGANIC_MIN_SAFETY (default 50); else the highest overall among
+     plans with safety >= ORGANIC_MIN_SAFETY; none -> no move (the drone hovers, the command stops)
+  4. judge unavailable -> highest (confidence x (0.5 + miner incentive)) among rule-passing plans
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import secrets
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import bittensor as bt
+
+from template.organic import llm
+from template.organic.plan import PROTOCOL, default_limits, hard_safety, parse_plan, waypoints
+from template.protocol import DroneMacroSynapse
+
+_BIND_LOCAL = {"0.0.0.0", "::", "[::]", "127.0.0.1", ""}
+
+
+def _status_dir() -> Path:
+    return Path(os.environ.get("DRONE_STATUS_DIR", "logs/status"))
+
+
+class OrganicService:
+    def __init__(self, validator: Any):
+        self.v = validator
+        self.token = (os.environ.get("ORGANIC_API_TOKEN") or "").strip()
+        self.timeout = float(os.environ.get("ORGANIC_MINER_TIMEOUT_S", "25"))
+        self.min_safety = int(os.environ.get("ORGANIC_MIN_SAFETY", "50"))
+        self.judge_model = os.environ.get("ORGANIC_JUDGE_MODEL", llm.DEFAULT_JUDGE_MODEL)
+        self.dendrite: bt.dendrite | None = None
+        # uid -> last seen answering this synapse (status 200) / refusing (404 etc.)
+        self.capable: dict[int, float] = {}
+        self.not_capable: dict[int, float] = {}
+        self.lock = asyncio.Lock()
+        self.stats = {"steps": 0, "audits": 0, "started": time.time(), "last_step": None}
+
+    # ------------------------------------------------------------- miners
+
+    def _serving_uids(self) -> list[int]:
+        mg = self.v.metagraph
+        out = []
+        for uid in range(int(mg.n)):
+            ax = mg.axons[uid]
+            if getattr(ax, "is_serving", False) and int(getattr(ax, "port", 0) or 0) > 0:
+                out.append(uid)
+        own = getattr(self.v, "uid", None)
+        return [u for u in out if u != own]
+
+    def _axon(self, uid: int):
+        import copy
+
+        ax = self.v.metagraph.axons[uid]
+        host = (os.environ.get("OPENFLY_VALIDATOR_MINER_AXON_HOST") or "").strip()
+        ext = str(getattr(self.dendrite, "external_ip", "") or "")
+        ip = str(getattr(ax, "ip", "") or "")
+        if host and (ip in _BIND_LOCAL or (ext and ip == ext)):
+            ax = copy.copy(ax)
+            ax.ip = host
+        return ax
+
+    async def _call(self, uid: int, syn: DroneMacroSynapse, timeout: float) -> tuple[int, Any, float]:
+        t0 = time.time()
+        r = await self.dendrite.call(target_axon=self._axon(uid), synapse=syn.model_copy(), timeout=timeout,
+                                     deserialize=False)
+        return uid, r, (time.time() - t0) * 1000.0
+
+    async def query(self, syn: DroneMacroSynapse, timeout: float) -> list[tuple[int, Any, float]]:
+        """Query every serving axon; stop waiting once every known-capable miner answered (+0.5 s grace)."""
+        uids = self._serving_uids()
+        tasks = {asyncio.create_task(self._call(u, syn, timeout)): u for u in uids}
+        done_res: list[tuple[int, Any, float]] = []
+        t0 = time.time()
+        pending = set(tasks)
+        capable = {u for u in uids if u in self.capable}
+        while pending:
+            done, pending = await asyncio.wait(pending, timeout=0.25, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                try:
+                    done_res.append(t.result())
+                except Exception as e:  # noqa: BLE001
+                    bt.logging.debug(f"organic call {tasks[t]}: {e}")
+            answered = {u for u, _, _ in done_res}
+            elapsed = time.time() - t0
+            if capable and capable <= answered and elapsed > 0.5:
+                break
+            if elapsed > timeout + 1:
+                break
+        for t in pending:
+            t.cancel()
+        for uid, r, _ms in done_res:
+            code = getattr(getattr(r, "dendrite", None), "status_code", None)
+            if code is not None and int(code) == 200:
+                self.capable[uid] = time.time()
+                self.not_capable.pop(uid, None)
+            elif code is not None and int(code) in (404, 400, 401, 403):
+                self.not_capable[uid] = time.time()
+                self.capable.pop(uid, None)
+        return done_res
+
+    async def discover(self) -> None:
+        """Cheap capability probe: empty instruction -> capable miners answer 200 with an error, no LLM call."""
+        syn = DroneMacroSynapse(instruction="", task_id="probe", frame_jpeg_b64=None)
+        await self.query(syn, timeout=12)
+        bt.logging.info(f"organic: capable miners {sorted(self.capable)}")
+
+    # ------------------------------------------------------------- step
+
+    async def step(self, body: dict[str, Any]) -> dict[str, Any]:
+        t_start = time.time()
+        frame = str(body.get("frame_jpeg_b64") or "")
+        instruction = str(body.get("instruction") or "").strip()[:800]
+        if not frame or not instruction:
+            raise ValueError("frame_jpeg_b64 and instruction are required")
+        limits = {**default_limits(), **(body.get("limits") or {})}
+        pose = body.get("pose") or None
+        history = body.get("history") or []
+        syn = DroneMacroSynapse(
+            instruction=instruction, task_id=str(body.get("task_id") or secrets.token_hex(6))[:64],
+            step_index=int(body.get("step_index") or 0), max_steps=int(body.get("max_steps") or 6),
+            frame_jpeg_b64=frame, ref_frame_jpeg_b64=body.get("ref_frame_jpeg_b64") or None,
+            history_json=json.dumps(history[-10:], ensure_ascii=False),
+            pose_json=json.dumps(pose) if pose else None, limits_json=json.dumps(limits),
+        )
+        if not self.capable:
+            await self.discover()
+        timeout = min(float(body.get("timeout_s") or self.timeout), 40.0)
+        raw = await self.query(syn, timeout)
+        t_miners = time.time()
+        mg = self.v.metagraph
+        rows: list[dict[str, Any]] = []
+        for uid, r, ms in raw:
+            code = getattr(getattr(r, "dendrite", None), "status_code", None)
+            if uid not in self.capable and not getattr(r, "plan_json", None):
+                continue  # miners that do not serve the synapse are not listed
+            row: dict[str, Any] = {
+                "uid": uid, "hotkey": mg.hotkeys[uid], "model": getattr(r, "model", None),
+                "status": int(code) if code is not None else None, "latency_ms": int(ms),
+                "incentive": round(float(mg.I[uid]), 6), "stake": round(float(mg.S[uid]), 4),
+            }
+            err = getattr(r, "miner_error", None)
+            if code is not None and int(code) != 200:
+                row["error"] = f"status {code}: {getattr(getattr(r, 'dendrite', None), 'status_message', '')}"[:200]
+            elif err:
+                row["error"] = str(err)[:200]
+            else:
+                try:
+                    plan = parse_plan(getattr(r, "plan_json", None) or "", limits)
+                    row["plan"] = plan.to_dict()
+                    row["_plan"] = plan
+                    row["confidence"] = plan.confidence
+                    bad = hard_safety(plan, pose, limits)
+                    if bad:
+                        row["rejected"] = "; ".join(bad)
+                    if pose and plan.kind in ("world_delta", "discrete"):
+                        end = waypoints(plan, pose)[-1]
+                        row["plan"]["predicted_end"] = {k: round(v, 2) for k, v in end.items()}
+                except (ValueError, json.JSONDecodeError) as e:
+                    row["error"] = f"bad plan: {e}"[:200]
+            rows.append(row)
+        rows.sort(key=lambda x: x["uid"])
+        cands = [r for r in rows if "_plan" in r and "rejected" not in r]
+        verdict = None
+        judge_meta: dict[str, Any] = {}
+        chosen: dict[str, Any] | None = None
+        reason = ""
+        if cands:
+            try:
+                verdict, judge_meta = await asyncio.to_thread(
+                    llm.judge_candidates, instruction, frame,
+                    [{"index": i, "plan": c["plan"]} for i, c in enumerate(cands)],
+                    history=history, pose=pose, model=self.judge_model)
+            except Exception as e:  # noqa: BLE001
+                judge_meta = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+            if verdict:
+                for i, c in enumerate(cands):
+                    c["judge"] = verdict["scores"].get(i)
+                ok = [i for i, c in enumerate(cands) if c.get("judge") and c["judge"]["safety"] >= self.min_safety]
+                for i, c in enumerate(cands):
+                    if c.get("judge") and c["judge"]["safety"] < self.min_safety:
+                        c["rejected"] = f"judge safety {c['judge']['safety']} < {self.min_safety}"
+                best = verdict["best_index"]
+                if best in ok:
+                    chosen = cands[best]
+                    reason = verdict["summary"] or "judge's choice"
+                elif ok:
+                    chosen = cands[max(ok, key=lambda i: cands[i]["judge"]["overall"])]
+                    reason = "judge's pick was unsafe or missing; highest overall among safe plans. " + verdict["summary"]
+                else:
+                    reason = "judge found no safe plan: " + (verdict["summary"] or "")
+            else:
+                chosen = max(cands, key=lambda c: c["confidence"] * (0.5 + c["incentive"]))
+                reason = "judge unavailable; highest confidence x (0.5 + incentive)"
+        else:
+            reason = "no usable plan from miners" if rows else "no miner serves drone-nav-v1-macro right now"
+        for r in rows:
+            r.pop("_plan", None)
+        out = {
+            "protocol": PROTOCOL, "task_id": syn.task_id, "step_index": syn.step_index, "responses": rows,
+            "chosen_uid": chosen["uid"] if chosen else None, "chosen_plan": chosen["plan"] if chosen else None,
+            "reason": reason[:600], "judge_model": self.judge_model,
+            "judge": {"summary": verdict["summary"] if verdict else None, "latency_ms": judge_meta.get("latency_ms"),
+                      "cost_usd": judge_meta.get("cost_usd"), "error": judge_meta.get("error")},
+            "timing_ms": {"miners": int((t_miners - t_start) * 1000), "total": int((time.time() - t_start) * 1000)},
+            "validator_uid": getattr(self.v, "uid", None), "validator_hotkey": self.v.wallet.hotkey.ss58_address,
+        }
+        self.stats["steps"] += 1
+        self.stats["last_step"] = time.time()
+        self._journal({"t": time.time(), "kind": "step", "task_id": syn.task_id, "step": syn.step_index,
+                       "instruction": instruction[:200], "chosen_uid": out["chosen_uid"],
+                       "responses": [{k: r.get(k) for k in ("uid", "model", "status", "latency_ms", "error", "rejected")}
+                                     | {"summary": (r.get("plan") or {}).get("summary"),
+                                        "judge": r.get("judge")} for r in rows],
+                       "timing_ms": out["timing_ms"]})
+        return out
+
+    async def audit(self, body: dict[str, Any]) -> dict[str, Any]:
+        v, meta = await asyncio.to_thread(
+            llm.audit_execution, str(body.get("instruction") or ""), str(body["first_frame_jpeg_b64"]),
+            str(body["last_frame_jpeg_b64"]), [str(x) for x in (body.get("log_lines") or [])][:30],
+            model=self.judge_model)
+        self.stats["audits"] += 1
+        self._journal({"t": time.time(), "kind": "audit", "task_id": body.get("task_id"), **v})
+        return {**v, "judge_model": self.judge_model, "latency_ms": meta.get("latency_ms"),
+                "validator_hotkey": self.v.wallet.hotkey.ss58_address}
+
+    def _journal(self, rec: dict[str, Any]) -> None:
+        try:
+            d = _status_dir()
+            d.mkdir(parents=True, exist_ok=True)
+            with open(d / "organic.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+        except OSError:
+            pass
+
+    def health(self) -> dict[str, Any]:
+        mg = self.v.metagraph
+        return {"ok": True, "protocol": PROTOCOL, "judge_model": self.judge_model, "min_safety": self.min_safety,
+                "capable_miners": [{"uid": u, "hotkey": mg.hotkeys[u], "seen": round(t)} for u, t in
+                                   sorted(self.capable.items())],
+                "validator_uid": getattr(self.v, "uid", None), **self.stats}
+
+
+def _app(svc: OrganicService):
+    from fastapi import FastAPI, HTTPException, Request
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    def auth(req: Request) -> None:
+        a = req.headers.get("authorization", "")
+        tok = a[7:].strip() if a.lower().startswith("bearer ") else ""
+        if not svc.token or not secrets.compare_digest(tok, svc.token):
+            raise HTTPException(401, "bad token")
+
+    @app.get("/organic/health")
+    async def health(req: Request):
+        auth(req)
+        return svc.health()
+
+    @app.post("/organic/step")
+    async def step(req: Request):
+        auth(req)
+        body = await req.json()
+        async with svc.lock:  # one command step at a time: the LLM budget and miners are shared
+            try:
+                return await svc.step(body)
+            except ValueError as e:
+                raise HTTPException(400, str(e)) from e
+
+    @app.post("/organic/audit")
+    async def audit(req: Request):
+        auth(req)
+        try:
+            return await svc.audit(await req.json())
+        except (KeyError, ValueError, llm.LLMError) as e:
+            raise HTTPException(400, str(e)[:300]) from e
+
+    return app
+
+
+def start_in_thread(validator: Any) -> threading.Thread | None:
+    port = int(os.environ.get("ORGANIC_HTTP_PORT", "0") or 0)
+    if port <= 0:
+        return None
+    if not (os.environ.get("ORGANIC_API_TOKEN") or "").strip():
+        bt.logging.error("organic: ORGANIC_HTTP_PORT set but ORGANIC_API_TOKEN empty; not starting")
+        return None
+
+    def run() -> None:
+        import uvicorn
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        svc = OrganicService(validator)
+        svc.dendrite = bt.dendrite(wallet=validator.wallet)
+        cfg = uvicorn.Config(_app(svc), host=os.environ.get("ORGANIC_HTTP_HOST", "0.0.0.0"), port=port,
+                             log_level="warning", loop="asyncio")
+        server = uvicorn.Server(cfg)
+        try:
+            loop.run_until_complete(svc.discover())
+        except Exception as e:  # noqa: BLE001 - discovery is retried on the first step
+            bt.logging.warning(f"organic: discovery failed: {e}")
+        loop.run_until_complete(server.serve())
+
+    t = threading.Thread(target=run, name="organic-http", daemon=True)
+    t.start()
+    bt.logging.info(f"organic: HTTP API on :{port} (protocol {PROTOCOL})")
+    return t
