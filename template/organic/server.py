@@ -54,6 +54,7 @@ class OrganicService:
         # uid -> last seen answering this synapse (status 200) / refusing (404 etc.)
         self.capable: dict[int, float] = {}
         self.not_capable: dict[int, float] = {}
+        self.last_discover = 0.0
         self.lock = asyncio.Lock()
         self.stats = {"steps": 0, "audits": 0, "started": time.time(), "last_step": None}
 
@@ -87,9 +88,10 @@ class OrganicService:
                                      deserialize=False)
         return uid, r, (time.time() - t0) * 1000.0
 
-    async def query(self, syn: DroneMacroSynapse, timeout: float) -> list[tuple[int, Any, float]]:
-        """Query every serving axon; stop waiting once every known-capable miner answered (+0.5 s grace)."""
-        uids = self._serving_uids()
+    async def query(self, syn: DroneMacroSynapse, timeout: float, uids: list[int] | None = None
+                    ) -> list[tuple[int, Any, float]]:
+        """Query axons (default: every serving one); stop waiting once every known-capable miner answered."""
+        uids = self._serving_uids() if uids is None else uids
         tasks = {asyncio.create_task(self._call(u, syn, timeout)): u for u in uids}
         done_res: list[tuple[int, Any, float]] = []
         t0 = time.time()
@@ -123,6 +125,7 @@ class OrganicService:
     async def discover(self) -> None:
         """Cheap capability probe: empty instruction -> capable miners answer 200 with an error, no LLM call."""
         syn = DroneMacroSynapse(instruction="", task_id="probe", frame_jpeg_b64=None)
+        self.last_discover = time.time()
         await self.query(syn, timeout=12)
         bt.logging.info(f"organic: capable miners {sorted(self.capable)}")
 
@@ -144,10 +147,13 @@ class OrganicService:
             history_json=json.dumps(history[-10:], ensure_ascii=False),
             pose_json=json.dumps(pose) if pose else None, limits_json=json.dumps(limits),
         )
-        if not self.capable:
+        # Signing + serialising the frame for ~50 axons costs seconds on this CPU, so a step only goes to miners
+        # known to serve the synapse; the capability probe (no LLM call) re-runs every ORGANIC_DISCOVER_S.
+        if not self.capable or time.time() - self.last_discover > float(os.environ.get("ORGANIC_DISCOVER_S", "600")):
             await self.discover()
         timeout = min(float(body.get("timeout_s") or self.timeout), 40.0)
-        raw = await self.query(syn, timeout)
+        serving = set(self._serving_uids())
+        raw = await self.query(syn, timeout, uids=[u for u in sorted(self.capable) if u in serving])
         t_miners = time.time()
         mg = self.v.metagraph
         rows: list[dict[str, Any]] = []
