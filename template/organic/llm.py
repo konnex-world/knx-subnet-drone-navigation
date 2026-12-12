@@ -87,7 +87,8 @@ def _history_text(history: list[dict[str, Any]] | None) -> str:
     lines = []
     for i, h in enumerate(history[-8:], 1):
         lines.append(f"  {i}. {h.get('summary') or h.get('motion_kind')}"
-                     + (f" — {str(h.get('explain'))[:120]}" if h.get("explain") else ""))
+                     + (f" — {str(h.get('explain'))[:120]}" if h.get("explain") else "")
+                     + (f" [RESULT: {str(h.get('result'))[:120]}]" if h.get("result") else ""))
     return "\n".join(lines)
 
 
