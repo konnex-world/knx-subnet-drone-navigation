@@ -28,6 +28,8 @@ services:
     env_file:
       - path: .env
         required: false
+      - path: env/organic.env
+        required: false
     environment:
       OPENFLY_SUBNET_MINER_MODEL: "openai"
       OPENAI_API_TOKEN: ""      # пусто: никаких платных вызовов (v1-путь уходит в rule-based)
@@ -35,6 +37,8 @@ services:
       NAVSIM_ENCODER_DIR: /app/models/all-MiniLM-L6-v2
       NAVSIM_TORCH_THREADS: "1"
       OMP_NUM_THREADS: "1"
+      # konnex/048: organic drone-nav-v1-macro (OPENROUTER_API_KEY + ORGANIC_ALLOWED_VALIDATORS in env/organic.env)
+      ORGANIC_MINER_MODEL: ${ORGANIC_MINER_MODEL_1:-openai/gpt-6-luna}
     command:
       - python3
       - neurons/miner.py
@@ -75,6 +79,8 @@ services:
     env_file:
       - path: .env
         required: false
+      - path: env/organic.env
+        required: false
     environment:
       OPENAI_API_TOKEN: ""
       HF_TOKEN: ""
@@ -85,6 +91,12 @@ services:
       VALIDATOR_SYNTHETIC_DEBUG: "0"   # в .env стоит 1 -> по 130 KB на раунд в logs/VALIDATOR_SYNTHETIC_DEBUG
       KONNEX_CONTROL_PLANE_URL: http://host.docker.internal:8788
       NAVSIM_ENABLED: "1"
+      # konnex/048: organic HTTP API (ORGANIC_API_TOKEN in env/organic.env), only via nginx :30443 /drone-organic/
+      ORGANIC_HTTP_PORT: "8796"
+      ORGANIC_JUDGE_MODEL: ${ORGANIC_JUDGE_MODEL:-anthropic/claude-sonnet-5.5}
+      ORGANIC_MIN_SAFETY: "50"
+    ports:
+      - "172.17.0.1:8796:8796"
     command:
       - python3
       - neurons/validator.py
@@ -117,3 +129,50 @@ services:
       - ./template:/app/template:ro
       - ./logs:/app/logs:rw
       - ./wallets:/root/.bittensor/wallets:ro
+
+  # konnex/048: two extra organic-only miners (different vision LLMs), so the feed shows a competition.
+  # macro_only: no navsim encoder (v2 rounds get an error answer -> score 0), axon only on the docker bridge.
+  macro-miner-2: &macro_miner
+    image: xsubnet-drone-miner:local
+    container_name: drone-macro-miner-2
+    restart: unless-stopped
+    entrypoint: []
+    env_file:
+      - path: env/organic.env
+        required: false
+    environment:
+      DRONE_MINER_MODE: macro_only
+      NAVSIM_PRELOAD: "0"
+      OPENAI_API_TOKEN: ""
+      HF_TOKEN: ""
+      OMP_NUM_THREADS: "1"
+      ORGANIC_MINER_MODEL: ${ORGANIC_MINER_MODEL_2:-google/gemini-3.5-flash-lite}
+    command: [python3, neurons/miner.py, --netuid, "4", --subtensor.chain_endpoint, ws://2.31.21.153:9945,
+              --wallet.name, miner, --wallet.hotkey, macro2, --axon.port, "8092",
+              --axon.external_ip, 91.99.85.32, --axon.external_port, "8092", --logging.info]
+    ports:
+      - "172.17.0.1:8092:8092"
+    mem_limit: 450m
+    cpus: 0.25
+    logging: *logging
+    volumes:
+      - ./neurons:/app/neurons:ro
+      - ./template:/app/template:ro
+      - ./logs:/app/logs:rw
+      - ./wallets:/root/.bittensor/wallets:ro
+
+  macro-miner-3:
+    <<: *macro_miner
+    container_name: drone-macro-miner-3
+    environment:
+      DRONE_MINER_MODE: macro_only
+      NAVSIM_PRELOAD: "0"
+      OPENAI_API_TOKEN: ""
+      HF_TOKEN: ""
+      OMP_NUM_THREADS: "1"
+      ORGANIC_MINER_MODEL: ${ORGANIC_MINER_MODEL_3:-anthropic/claude-haiku-5.5}
+    command: [python3, neurons/miner.py, --netuid, "4", --subtensor.chain_endpoint, ws://2.31.21.153:9945,
+              --wallet.name, miner, --wallet.hotkey, macro3, --axon.port, "8093",
+              --axon.external_ip, 91.99.85.32, --axon.external_port, "8093", --logging.info]
+    ports:
+      - "172.17.0.1:8093:8093"
