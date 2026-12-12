@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import bittensor as bt
+from fastapi import FastAPI, HTTPException, Request
 
 from template.organic import llm
 from template.organic.plan import PROTOCOL, default_limits, hard_safety, parse_plan, waypoints
@@ -263,8 +264,7 @@ class OrganicService:
 
 
 def _app(svc: OrganicService):
-    from fastapi import FastAPI, HTTPException, Request
-
+    # (FastAPI/Request imported at module level: with postponed annotations a local import is not resolvable)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     def auth(req: Request) -> None:
