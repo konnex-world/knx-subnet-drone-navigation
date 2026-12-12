@@ -148,7 +148,8 @@ def miner_plan(instruction: str, frame_b64: str, *, model: str | None = None, hi
                                                             ref_frame_b64=ref_frame_b64)}]
     last_err = None
     for attempt in range(2):
-        raw, meta = chat(model, msgs, max_tokens=300, temperature=0.2, timeout=timeout)
+        raw, meta = chat(model, msgs, max_tokens=int(os.environ.get("ORGANIC_MINER_MAX_TOKENS", "600")),
+                         temperature=0.2, timeout=timeout)
         try:
             plan = parse_plan(raw, lim)
             meta["attempts"] = attempt + 1

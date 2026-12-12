@@ -144,9 +144,23 @@ def parse_plan(raw: Any, limits: dict[str, Any] | None = None) -> Plan:
             s = s.strip("`")
             s = s[s.find("{"):] if "{" in s else s
         a, b = s.find("{"), s.rfind("}")
-        if a < 0 or b < a:
+        if a < 0:
             raise ValueError("no JSON object")
-        obj = json.loads(s[a:b + 1])
+        obj = None
+        if b > a:
+            try:
+                obj = json.loads(s[a:b + 1])
+            except ValueError:
+                obj = None
+        if obj is None:  # answer cut by max_tokens inside "explain": close the string / object and try again
+            for tail in ('"}', "}", '"}}', "}}"):
+                try:
+                    obj = json.loads(s[a:] + tail)
+                    break
+                except ValueError:
+                    continue
+        if obj is None:
+            raise ValueError("no complete JSON object")
     if not isinstance(obj, dict):
         raise ValueError("plan is not an object")
     kind = str(obj.get("motion_kind") or obj.get("kind") or "").strip().lower()
