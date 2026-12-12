@@ -499,7 +499,7 @@ class Miner(BaseMinerNeuron):
             return synapse
         d = plan.to_dict()
         d["llm_ms"] = meta.get("latency_ms")
-        synapse.plan_json = json.dumps(d, ensure_ascii=False)
+        synapse.plan_json = json.dumps(d, ensure_ascii=True)
         synapse.confidence = float(plan.confidence)
         synapse.miner_error = None
         bt.logging.info(f"DRONE_MACRO task={synapse.task_id} step={synapse.step_index} {plan.summary()} "

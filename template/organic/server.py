@@ -144,7 +144,7 @@ class OrganicService:
             instruction=instruction, task_id=str(body.get("task_id") or secrets.token_hex(6))[:64],
             step_index=int(body.get("step_index") or 0), max_steps=int(body.get("max_steps") or 6),
             frame_jpeg_b64=frame, ref_frame_jpeg_b64=body.get("ref_frame_jpeg_b64") or None,
-            history_json=json.dumps(history[-10:], ensure_ascii=False),
+            history_json=json.dumps(history[-10:], ensure_ascii=True),
             pose_json=json.dumps(pose) if pose else None, limits_json=json.dumps(limits),
         )
         # Signing + serialising the frame for ~50 axons costs seconds on this CPU, so a step only goes to miners
