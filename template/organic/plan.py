@@ -8,6 +8,12 @@ A miner answers one organic step with ONE plan (JSON in ``DroneMacroSynapse.plan
     {"motion_kind": "exit", "confidence": 0.9, "explain": "on top of the red tower"}
     {"motion_kind": "send_to_user", "user_message": "I count 3 cranes", "explain": "..."}
 
+Mission mode (konnex/051, multi-step missions with a checklist and a photo report) adds:
+    {"motion_kind": "orbit", "center_forward_m": 60, "center_right_m": 0, "angle_deg": 90, "up_m": 0, ...}
+    {"motion_kind": "look_at", "target_forward_m": 80, "target_right_m": -20, ...}
+    {"motion_kind": "photo", "caption": "north facade of the green-dome building", ...}
+    {"motion_kind": "report", "report_text": "all four sides photographed, back at the start", ...}
+
 world_delta is in the drone body frame at the START of the move: forward along the heading, right = starboard, up = world
 +Z, yaw_deg positive = turn LEFT (counter-clockwise seen from above). The drone translates and turns at the same time and
 ends facing the new heading. Discrete ids keep the drone-nav-v1 vocabulary (``ACTION_LABELS_DRONE_NAV``); a sequence is
@@ -54,12 +60,20 @@ MAX_FORWARD_M = _f("ORGANIC_MAX_FORWARD_M", 60.0)
 MAX_SIDE_M = _f("ORGANIC_MAX_SIDE_M", 40.0)
 MAX_UP_M = _f("ORGANIC_MAX_UP_M", 30.0)
 MAX_YAW_DEG = 180.0
+# orbit (konnex/051): radius = distance drone -> centre, flown as an arc that keeps the camera on the centre
+MIN_ORBIT_R = _f("ORGANIC_MIN_ORBIT_R_M", 8.0)
+MAX_ORBIT_R = _f("ORGANIC_MAX_ORBIT_R_M", 250.0)
+MAX_ORBIT_DEG = _f("ORGANIC_MAX_ORBIT_DEG", 180.0)
+ORBIT_STEP_DEG = 15.0  # one waypoint per 15 degrees of arc
+MISSION_ONLY_KINDS = ("photo", "report")
+MOTION_KINDS = ("world_delta", "discrete", "orbit", "look_at")
 
 
 def default_limits() -> dict[str, Any]:
     return {
         "max_forward_m": MAX_FORWARD_M, "max_side_m": MAX_SIDE_M, "max_up_m": MAX_UP_M, "max_yaw_deg": MAX_YAW_DEG,
-        "max_actions": MAX_ACTIONS,
+        "max_actions": MAX_ACTIONS, "min_orbit_r_m": MIN_ORBIT_R, "max_orbit_r_m": MAX_ORBIT_R,
+        "max_orbit_deg": MAX_ORBIT_DEG,
         # flight envelope; the orchestrator overrides with the real map (pose units: metres, z = altitude)
         "min_z": _f("ORGANIC_MIN_Z", 6.0), "max_z": _f("ORGANIC_MAX_Z", 250.0),
         "max_radius_m": _f("ORGANIC_MAX_RADIUS_M", 900.0), "origin_xy": [0.0, 0.0],
@@ -76,13 +90,18 @@ class Plan:
     actions: list[int] = field(default_factory=list)
     user_message: str = ""
     photo: bool = False
+    center_forward_m: float = 0.0  # orbit: centre / look_at: target, body frame at the start of the move
+    center_right_m: float = 0.0
+    angle_deg: float = 0.0  # orbit: + = counter-clockwise seen from above (the drone slides to its right)
+    caption: str = ""  # photo
+    report_text: str = ""  # report
     confidence: float = 0.5
     explain: str = ""
     notes: list[str] = field(default_factory=list)  # clamps applied etc.
 
     @property
     def terminal(self) -> bool:
-        return self.kind in ("exit", "send_to_user")
+        return self.kind in ("exit", "send_to_user", "report")
 
     def summary(self) -> str:
         if self.kind == "world_delta":
@@ -98,6 +117,17 @@ class Plan:
             return ", ".join(parts) or "hover"
         if self.kind == "discrete":
             return " ".join(ACTION_LABELS_DRONE_NAV.get(a, str(a)) for a in self.actions) or "hover"
+        if self.kind == "orbit":
+            r = math.hypot(self.center_forward_m, self.center_right_m)
+            s = f"orbit {abs(self.angle_deg):.0f}° {'counter-clockwise' if self.angle_deg > 0 else 'clockwise'} at r={r:.0f} m"
+            return s + (f", {'up' if self.up_m > 0 else 'down'} {abs(self.up_m):.0f} m" if abs(self.up_m) >= 0.5 else "")
+        if self.kind == "look_at":
+            return f"look at the point {self.center_forward_m:.0f} m ahead, {abs(self.center_right_m):.0f} m " \
+                   f"{'right' if self.center_right_m > 0 else 'left'}"
+        if self.kind == "photo":
+            return "photo: " + (self.caption[:100] or "(no caption)")
+        if self.kind == "report":
+            return "report: " + self.report_text[:100]
         if self.kind == "send_to_user":
             return "message: " + self.user_message[:120]
         return self.kind
@@ -110,6 +140,15 @@ class Plan:
                      yaw_deg=round(self.yaw_deg, 1))
         if self.kind == "discrete":
             d["actions"] = list(self.actions)
+        if self.kind == "orbit":
+            d.update(center_forward_m=round(self.center_forward_m, 2), center_right_m=round(self.center_right_m, 2),
+                     angle_deg=round(self.angle_deg, 1), up_m=round(self.up_m, 2))
+        if self.kind == "look_at":
+            d.update(target_forward_m=round(self.center_forward_m, 2), target_right_m=round(self.center_right_m, 2))
+        if self.kind == "photo":
+            d["caption"] = self.caption[:200]
+        if self.kind == "report":
+            d["report_text"] = self.report_text[:1500]
         if self.user_message:
             d["user_message"] = self.user_message[:500]
         if self.photo:
@@ -165,7 +204,9 @@ def parse_plan(raw: Any, limits: dict[str, Any] | None = None) -> Plan:
         raise ValueError("plan is not an object")
     kind = str(obj.get("motion_kind") or obj.get("kind") or "").strip().lower()
     aliases = {"move": "world_delta", "delta": "world_delta", "actions": "discrete", "sequence": "discrete",
-               "stop": "exit", "done": "exit", "message": "send_to_user"}
+               "stop": "exit", "done": "exit", "message": "send_to_user", "circle": "orbit", "fly_around": "orbit",
+               "take_photo": "photo", "make_photo": "photo", "snapshot": "photo", "final_report": "report",
+               "finish": "report", "face": "look_at", "lookat": "look_at"}
     kind = aliases.get(kind, kind)
     conf = max(0.0, min(1.0, _num(obj.get("confidence"), 0.5)))
     explain = str(obj.get("explain") or obj.get("reason") or "").strip()[:600]
@@ -213,6 +254,43 @@ def parse_plan(raw: Any, limits: dict[str, Any] | None = None) -> Plan:
         if not acts:
             raise ValueError("discrete plan has no motion")
         return Plan("discrete", actions=acts, photo=photo, confidence=conf, explain=explain, notes=notes)
+    if kind == "orbit":
+        cf = _num(obj.get("center_forward_m"))
+        cr = _num(obj.get("center_right_m"))
+        r = math.hypot(cf, cr)
+        if r < 1e-6:
+            raise ValueError("orbit: the centre must not be at the drone itself")
+        if r < float(lim["min_orbit_r_m"]) or r > float(lim["max_orbit_r_m"]):
+            tgt = min(max(r, float(lim["min_orbit_r_m"])), float(lim["max_orbit_r_m"]))
+            notes.append(f"orbit radius clamped {r:.0f}->{tgt:.0f}")
+            cf, cr = cf * tgt / r, cr * tgt / r
+        ang = _clamp(_num(obj.get("angle_deg"), 90.0), float(lim["max_orbit_deg"]), "angle_deg", notes)
+        if abs(ang) < 5.0:
+            raise ValueError("orbit: angle_deg must be at least 5 degrees")
+        p = Plan("orbit", confidence=conf, explain=explain, notes=notes)
+        p.center_forward_m, p.center_right_m, p.angle_deg = cf, cr, ang
+        p.up_m = _clamp(_num(obj.get("up_m")), float(lim["max_up_m"]), "up_m", notes)
+        return p
+    if kind == "look_at":
+        tf = _num(obj.get("target_forward_m", obj.get("center_forward_m")))
+        tr = _num(obj.get("target_right_m", obj.get("center_right_m")))
+        if math.hypot(tf, tr) < 1.0:
+            raise ValueError("look_at: the target must be at least 1 m away")
+        p = Plan("look_at", confidence=conf, explain=explain, notes=notes)
+        p.center_forward_m, p.center_right_m = tf, tr
+        if abs(_look_yaw_deg(p)) < 1.0:
+            raise ValueError("look_at: already facing the target (use another action)")
+        return p
+    if kind == "photo":
+        cap = " ".join(str(obj.get("caption") or obj.get("label") or "").split())[:200]
+        if not cap:
+            raise ValueError("photo without caption")
+        return Plan("photo", caption=cap, confidence=conf, explain=explain)
+    if kind == "report":
+        txt = " ".join(str(obj.get("report_text") or obj.get("user_message") or obj.get("message") or "").split())[:1500]
+        if not txt:
+            raise ValueError("report without report_text")
+        return Plan("report", report_text=txt, confidence=conf, explain=explain)
     if kind == "exit":
         return Plan("exit", confidence=conf, explain=explain)
     if kind == "send_to_user":
@@ -231,6 +309,28 @@ def body_to_world(forward_m: float, right_m: float, yaw_rad: float) -> tuple[flo
     return forward_m * c + right_m * s, forward_m * s - right_m * c
 
 
+def _look_yaw_deg(plan: Plan) -> float:
+    """look_at: how far to turn (degrees, + = left) so that the target in the body frame is straight ahead."""
+    return math.degrees(math.atan2(-plan.center_right_m, plan.center_forward_m))
+
+
+def orbit_waypoints(plan: Plan, pose: dict[str, float]) -> list[dict[str, float]]:
+    """Arc around the centre (body frame at the start): one pose per ORBIT_STEP_DEG, camera always on the centre."""
+    x, y, z, yaw = (float(pose.get(k, 0.0)) for k in ("x", "y", "z", "yaw"))
+    dx, dy = body_to_world(plan.center_forward_m, plan.center_right_m, yaw)
+    cx, cy = x + dx, y + dy
+    r = math.hypot(dx, dy)
+    a0 = math.atan2(y - cy, x - cx)
+    n = max(1, math.ceil(abs(plan.angle_deg) / ORBIT_STEP_DEG))
+    sign = 1.0 if plan.angle_deg > 0 else -1.0
+    out = []
+    for k in range(1, n + 1):
+        a = a0 + sign * math.radians(abs(plan.angle_deg)) * k / n
+        px, py = cx + r * math.cos(a), cy + r * math.sin(a)
+        out.append({"x": px, "y": py, "z": z + plan.up_m * k / n, "yaw": math.atan2(cy - py, cx - px)})
+    return out
+
+
 def waypoints(plan: Plan, pose: dict[str, float]) -> list[dict[str, float]]:
     """Poses (x, y, z, yaw rad) the drone passes, start excluded. world_delta = one segment, discrete = one per id."""
     x, y, z, yaw = (float(pose.get(k, 0.0)) for k in ("x", "y", "z", "yaw"))
@@ -238,6 +338,10 @@ def waypoints(plan: Plan, pose: dict[str, float]) -> list[dict[str, float]]:
     if plan.kind == "world_delta":
         dx, dy = body_to_world(plan.forward_m, plan.right_m, yaw)
         out.append({"x": x + dx, "y": y + dy, "z": z + plan.up_m, "yaw": yaw + math.radians(plan.yaw_deg)})
+    elif plan.kind == "orbit":
+        out = orbit_waypoints(plan, pose)
+    elif plan.kind == "look_at":
+        out.append({"x": x, "y": y, "z": z, "yaw": yaw + math.radians(_look_yaw_deg(plan))})
     elif plan.kind == "discrete":
         for a in plan.actions:
             f, r, u, yd = DISCRETE_STEP[a]
@@ -256,7 +360,7 @@ def path_length(plan: Plan, pose: dict[str, float]) -> float:
 
 def hard_safety(plan: Plan, pose: dict[str, float] | None, limits: dict[str, Any] | None) -> list[str]:
     """Rule violations that reject a plan no matter what the judge says (ground, ceiling, leaving the map)."""
-    if pose is None or plan.kind not in ("world_delta", "discrete"):
+    if pose is None or plan.kind not in MOTION_KINDS:
         return []
     lim = {**default_limits(), **(limits or {})}
     bad: list[str] = []

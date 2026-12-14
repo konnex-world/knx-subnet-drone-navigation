@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import time
 import urllib.error
 import urllib.request
 from typing import Any
 
-from template.organic.plan import DISCRETE_STEP, Plan, default_limits, parse_plan
+from template.organic.plan import DISCRETE_STEP, MISSION_ONLY_KINDS, Plan, default_limits, parse_plan
 
 OPENROUTER_URL = os.environ.get("OPENROUTER_API_BASE", "https://openrouter.ai/api/v1").rstrip("/") + "/chat/completions"
 DEFAULT_MINER_MODEL = "anthropic/claude-haiku-5.5"
@@ -81,18 +82,51 @@ def _discrete_table() -> str:
     return "\n".join(rows)
 
 
-def _history_text(history: list[dict[str, Any]] | None) -> str:
+def _history_text(history: list[dict[str, Any]] | None, keep: int = 8) -> str:
     if not history:
         return "(none: this is the first move of the command)"
     lines = []
-    for i, h in enumerate(history[-8:], 1):
+    base = max(0, len(history) - keep)
+    for i, h in enumerate(history[-keep:], base + 1):
         lines.append(f"  {i}. {h.get('summary') or h.get('motion_kind')}"
                      + (f" — {str(h.get('explain'))[:120]}" if h.get("explain") else "")
                      + (f" [RESULT: {str(h.get('result'))[:120]}]" if h.get("result") else ""))
     return "\n".join(lines)
 
 
-def miner_system_prompt(limits: dict[str, Any]) -> str:
+MISSION_ACTIONS = """
+MISSION MODE. The operator gave a multi-step MISSION, not a one-off command. You get the mission text, a CHECKLIST
+(done / still to do), the photos already taken, the moves flown so far with their results and the last camera frames.
+Plan the NEXT move that advances the first unfinished checklist item. Extra actions you may use:
+  {"motion_kind": "orbit", "center_forward_m": <m>, "center_right_m": <m>, "angle_deg": <deg>, "up_m": <m>, "confidence": ..., "explain": ...}
+      fly an ARC around a centre point given in the body frame at the start of the move (centre 60 m ahead = the
+      middle of the building you are circling). The camera stays on the centre. angle_deg > 0: counter-clockwise seen
+      from above (the drone slides to its RIGHT while looking at the centre), < 0: clockwise (slides LEFT). Max 180 per move.
+      Radius = distance to the centre: pick it larger than the building's half-size plus a margin (30-80 m for a
+      tower); 90 degrees per move is a good step, so a full circle is four moves with a photo after each.
+  {"motion_kind": "look_at", "target_forward_m": <m>, "target_right_m": <m>, ...}   turn in place towards a point
+  {"motion_kind": "photo", "caption": "<what is in the frame, which side/angle>", "confidence": ..., "explain": ...}
+      take a photo of the CURRENT view (no movement). Make it only when the target is clearly in the frame; the caption
+      is the evidence: name the object and the side or angle ("south facade of the green-dome building").
+  {"motion_kind": "report", "report_text": "<2-4 sentences: what was done, what is missing if anything>", ...}
+      FINISH the mission. Allowed only when every required checklist item is done (or you are out of moves; then say
+      honestly what is missing). The system attaches the photos and writes per-photo descriptions.
+Mission rules:
+- In mission mode finish with "report", never with "exit".
+- One action per answer. Move around the target in steps, check the new frame, then photo. Do not take two
+  photos of the same side. Do not repeat a move that was blocked or did not help: change the radius or the altitude.
+- Altitude: stay level with or above the upper part of the building while circling, so the facade fills the frame.
+- If the checklist asks to come back, fly back towards the start point shown in the mission block.
+- Compass sides (north/east/south/west) are relative to the heading at the START of the mission: north = the direction
+  the drone faced when the mission began; name the side you are on from the orbit angle already flown."""
+
+
+def miner_system_prompt(limits: dict[str, Any], mission: bool = False) -> str:
+    base = _miner_system_prompt(limits)
+    return base + ("\n" + MISSION_ACTIONS if mission else "")
+
+
+def _miner_system_prompt(limits: dict[str, Any]) -> str:
     return f"""You pilot a camera drone over a photoreal city (Unreal Engine) for a human operator.
 You see the drone's forward camera (horizontal view, no gimbal tilt). Each call you plan ONE MACRO MOVE that the drone
 flies smoothly in one go; then you get a new frame. Use few, decisive moves: a typical command needs 2-5 moves.
@@ -122,15 +156,53 @@ Rules:
 - The previous moves of this command are listed; do not repeat a move that did not help."""
 
 
+def checklist_text(mission: dict[str, Any] | None) -> str:
+    rows = []
+    for c in (mission or {}).get("checklist") or []:
+        rows.append(f"  [{'x' if c.get('done') else ' '}] {c.get('id')}: {c.get('text')}"
+                    + ("" if c.get("required", True) else " (optional)"))
+    return "\n".join(rows) or "  (none)"
+
+
+def photos_text(mission: dict[str, Any] | None) -> str:
+    ph = (mission or {}).get("photos") or []
+    return "\n".join(f"  #{p.get('n')} (move {p.get('step')}): {p.get('caption')}" for p in ph) or "  (none yet)"
+
+
+def mission_block(mission: dict[str, Any], pose: dict[str, Any] | None) -> str:
+    sp = mission.get("start_pose") or {}
+    lines = []
+    if sp:
+        lines.append(f"Start point of the mission: x {float(sp.get('x', 0)):.0f}, y {float(sp.get('y', 0)):.0f}, "
+                     f"altitude {float(sp.get('z', 0)):.0f} m, heading {math.degrees(float(sp.get('yaw', 0))):.0f} deg.")
+    if pose and mission.get("distance_from_start_m") is not None:
+        lines.append(f"Now: x {float(pose.get('x', 0)):.0f}, y {float(pose.get('y', 0)):.0f}, altitude "
+                     f"{float(pose.get('z', 0)):.0f} m, heading {math.degrees(float(pose.get('yaw', 0))):.0f} deg; "
+                     f"{float(mission['distance_from_start_m']):.0f} m from the start point.")
+    return "\n".join(lines)
+
+
 def miner_user_content(instruction: str, frame_b64: str, *, history: list[dict[str, Any]] | None,
                        pose: dict[str, Any] | None, step_index: int, max_steps: int,
-                       ref_frame_b64: str | None = None) -> list[dict[str, Any]]:
+                       ref_frame_b64: str | None = None, mission: dict[str, Any] | None = None,
+                       recent_frames_b64: list[str] | None = None) -> list[dict[str, Any]]:
     alt = f"{float(pose['z']):.0f} m" if pose and pose.get("z") is not None else "unknown"
-    txt = (f"Operator command: {instruction.strip()[:600]}\n"
-           f"Move {step_index + 1} of at most {max_steps}. Current altitude: {alt}.\n"
-           f"Moves already flown for this command (oldest first):\n{_history_text(history)}\n")
+    if mission:
+        txt = (f"MISSION: {instruction.strip()[:1200]}\n"
+               f"Move {step_index + 1} of at most {max_steps}. Current altitude: {alt}.\n"
+               f"{mission_block(mission, pose)}\n"
+               f"CHECKLIST ([x] = done, judged by the validator):\n{checklist_text(mission)}\n"
+               f"Photos already taken:\n{photos_text(mission)}\n"
+               f"Moves flown so far in this mission (oldest first):\n{_history_text(history, keep=14)}\n")
+    else:
+        txt = (f"Operator command: {instruction.strip()[:600]}\n"
+               f"Move {step_index + 1} of at most {max_steps}. Current altitude: {alt}.\n"
+               f"Moves already flown for this command (oldest first):\n{_history_text(history)}\n")
     content: list[dict[str, Any]] = [{"type": "text", "text": txt}]
-    if ref_frame_b64 and step_index > 0:
+    if mission and recent_frames_b64:
+        content.append({"type": "text", "text": f"Memory: your last {len(recent_frames_b64)} camera frames, oldest first (small):"})
+        content += [_img(b) for b in recent_frames_b64]
+    elif ref_frame_b64 and step_index > 0:
         content += [{"type": "text", "text": "Camera view when the command was given:"}, _img(ref_frame_b64)]
     content += [{"type": "text", "text": "CURRENT camera view (plan from this one):"}, _img(frame_b64)]
     return content
@@ -138,20 +210,24 @@ def miner_user_content(instruction: str, frame_b64: str, *, history: list[dict[s
 
 def miner_plan(instruction: str, frame_b64: str, *, model: str | None = None, history=None, pose=None,
                step_index: int = 0, max_steps: int = 6, limits: dict[str, Any] | None = None,
-               ref_frame_b64: str | None = None, timeout: float = 25.0) -> tuple[Plan, dict[str, Any]]:
+               ref_frame_b64: str | None = None, timeout: float = 25.0, mission: dict[str, Any] | None = None,
+               recent_frames_b64: list[str] | None = None) -> tuple[Plan, dict[str, Any]]:
     """Reference miner: one vision-LLM call -> normalised plan. Retries once on a malformed answer."""
     lim = {**default_limits(), **(limits or {})}
     model = model or os.environ.get("ORGANIC_MINER_MODEL", DEFAULT_MINER_MODEL)
-    msgs = [{"role": "system", "content": miner_system_prompt(lim)},
+    msgs = [{"role": "system", "content": miner_system_prompt(lim, mission=bool(mission))},
             {"role": "user", "content": miner_user_content(instruction, frame_b64, history=history, pose=pose,
                                                             step_index=step_index, max_steps=max_steps,
-                                                            ref_frame_b64=ref_frame_b64)}]
+                                                            ref_frame_b64=ref_frame_b64, mission=mission,
+                                                            recent_frames_b64=recent_frames_b64)}]
     last_err = None
     for attempt in range(2):
         raw, meta = chat(model, msgs, max_tokens=int(os.environ.get("ORGANIC_MINER_MAX_TOKENS", "600")),
                          temperature=0.2, timeout=timeout)
         try:
             plan = parse_plan(raw, lim)
+            if not mission and plan.kind in MISSION_ONLY_KINDS:
+                raise ValueError(f"{plan.kind} is only available in mission mode")
             meta["attempts"] = attempt + 1
             meta["raw"] = raw[:800]
             return plan, meta
@@ -176,22 +252,45 @@ Reply with ONE JSON object only:
  "best_index": 0, "summary": "<one or two sentences: why the winner>"}"""
 
 
+JUDGE_MISSION = """
+MISSION MODE. The operator's command is a multi-step mission with a CHECKLIST. Besides scoring, you keep the checklist
+up to date. Judge each item from the evidence: the moves flown (with results), the photos taken with their captions,
+the current camera frame and the distance from the start point. Mark an item done only when the evidence supports it
+(a photo item is done only when a photo with a matching caption exists; "come back" only when the drone is within
+~40 m of the start point). Items already done stay done. Add to the JSON answer:
+  "checklist_done": ["<ids of ALL items that are done now, including earlier ones>"],
+  "progress": "<one short sentence: where the mission stands and what is next>"
+Proposal kinds specific to missions: orbit (arc around a centre, camera stays on it), look_at, photo (snapshot of the
+CURRENT view: score task_match by whether the caption is true for the frame and adds a new item/side), report
+(finish: task_match above 30 only if every REQUIRED item is done; otherwise score it low). A move that repeats a
+blocked or useless move gets a low task_match."""
+
+
 def judge_candidates(instruction: str, frame_b64: str, candidates: list[dict[str, Any]], *,
                      history=None, pose=None, model: str | None = None,
-                     timeout: float = 25.0) -> tuple[dict[str, Any], dict[str, Any]]:
+                     timeout: float = 25.0, mission: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """candidates: [{"index", "plan": Plan.to_dict(), "predicted_end": {...}}]. Returns (verdict, meta)."""
     model = model or os.environ.get("ORGANIC_JUDGE_MODEL", DEFAULT_JUDGE_MODEL)
     alt = f"{float(pose['z']):.0f} m" if pose and pose.get("z") is not None else "unknown"
-    lines = [f"Operator command: {instruction.strip()[:600]}", f"Current altitude: {alt}",
-             f"Moves already flown for this command:\n{_history_text(history)}", "",
-             "Body-frame convention: forward_m ahead, right_m to the right, up_m climb, yaw_deg + = turn left.",
-             "Proposals:"]
+    if mission:
+        lines = [f"MISSION: {instruction.strip()[:1200]}", f"Current altitude: {alt}", mission_block(mission, pose),
+                 f"CHECKLIST ([x] = done so far):\n{checklist_text(mission)}",
+                 f"Photos already taken:\n{photos_text(mission)}",
+                 f"Moves flown so far (with results):\n{_history_text(history, keep=14)}", "",
+                 "Body-frame convention: forward_m ahead, right_m to the right, up_m climb, yaw_deg + = turn left.",
+                 "Proposals:"]
+    else:
+        lines = [f"Operator command: {instruction.strip()[:600]}", f"Current altitude: {alt}",
+                 f"Moves already flown for this command:\n{_history_text(history)}", "",
+                 "Body-frame convention: forward_m ahead, right_m to the right, up_m climb, yaw_deg + = turn left.",
+                 "Proposals:"]
     for c in candidates:
         lines.append(f"[{c['index']}] {json.dumps(c['plan'], ensure_ascii=False)[:900]}")
     content = [{"type": "text", "text": "\n".join(lines)}, {"type": "text", "text": "CURRENT camera view:"},
                _img(frame_b64)]
-    raw, meta = chat(model, [{"role": "system", "content": JUDGE_SYSTEM}, {"role": "user", "content": content}],
-                     max_tokens=700, temperature=0.1, timeout=timeout)
+    raw, meta = chat(model, [{"role": "system", "content": JUDGE_SYSTEM + (JUDGE_MISSION if mission else "")},
+                             {"role": "user", "content": content}],
+                     max_tokens=1000 if mission else 700, temperature=0.1, timeout=timeout)
     s = raw.strip()
     a, b = s.find("{"), s.rfind("}")
     if a < 0 or b < a:
@@ -209,7 +308,13 @@ def judge_candidates(instruction: str, frame_b64: str, candidates: list[dict[str
         best = int(obj.get("best_index", -1))
     except (TypeError, ValueError):
         best = -1
-    return {"scores": scores, "best_index": best, "summary": str(obj.get("summary") or "")[:500]}, meta
+    out = {"scores": scores, "best_index": best, "summary": str(obj.get("summary") or "")[:500]}
+    if mission:
+        known = {str(c.get("id")) for c in mission.get("checklist") or []}
+        cd = obj.get("checklist_done")
+        out["checklist_done"] = [str(x) for x in cd if str(x) in known] if isinstance(cd, list) else None
+        out["progress"] = str(obj.get("progress") or "")[:300]
+    return out, meta
 
 
 AUDIT_SYSTEM = """You audit a finished drone command (proof of execution). You get the operator command, the log of
@@ -230,6 +335,84 @@ def audit_execution(instruction: str, first_b64: str, last_b64: str, log_lines: 
     v = str(obj.get("verdict") or "partial")
     return {"verdict": v if v in ("verified", "partial", "not_done") else "partial",
             "score": max(0, min(100, int(float(obj.get("score") or 0)))), "explain": str(obj.get("explain") or "")[:400]}, meta
+
+
+# ------------------------------------------------------------------ mission: checklist at the start, report at the end
+
+MISSION_PLAN_SYSTEM = """You are the validator's judge of a drone-control subnet. The operator gave a multi-step mission for
+a camera drone flying over a city. Turn it into a short CHECKLIST that the miners follow and you grade step by step.
+Rules: 3 to 8 items, each one observable (a place reached, a photo of a named side, a return, the final report); one
+photo item per requested side/angle with the compass side in the text (north/east/south/west relative to the drone's
+heading at the start); the LAST item is always "Send the final report with the photos". Mark items required=true unless
+the operator made them optional. Keep each item under 110 characters, English. You also see the first camera frame.
+Reply with ONE JSON object only:
+{"title": "<short mission title, under 60 chars>",
+ "checklist": [{"id": "c1", "text": "...", "required": true}, ...],
+ "note": "<one sentence: what you understood the target to be>"}"""
+
+
+def mission_plan(mission_text: str, frame_b64: str | None, *, model: str | None = None,
+                 timeout: float = 40.0) -> tuple[dict[str, Any], dict[str, Any]]:
+    model = model or os.environ.get("ORGANIC_JUDGE_MODEL", DEFAULT_JUDGE_MODEL)
+    content: list[dict[str, Any]] = [{"type": "text", "text": f"Mission: {mission_text.strip()[:1200]}"}]
+    if frame_b64:
+        content += [{"type": "text", "text": "First camera frame:"}, _img(frame_b64)]
+    raw, meta = chat(model, [{"role": "system", "content": MISSION_PLAN_SYSTEM}, {"role": "user", "content": content}],
+                     max_tokens=900, temperature=0.1, timeout=timeout)
+    s = raw.strip()
+    obj = json.loads(s[s.find("{"):s.rfind("}") + 1])
+    items = []
+    for i, c in enumerate(obj.get("checklist") or [], 1):
+        if isinstance(c, dict) and str(c.get("text") or "").strip():
+            items.append({"id": f"c{i}", "text": " ".join(str(c["text"]).split())[:160],
+                          "required": bool(c.get("required", True))})
+    if not items:
+        raise LLMError("mission plan: empty checklist")
+    items = items[:9]
+    if not any("report" in i["text"].lower() for i in items[-1:]):
+        items.append({"id": f"c{len(items) + 1}", "text": "Send the final report with the photos", "required": True})
+    return {"title": " ".join(str(obj.get("title") or mission_text).split())[:80], "checklist": items,
+            "note": str(obj.get("note") or "")[:240]}, meta
+
+
+MISSION_REPORT_SYSTEM = """You write the final REPORT of a drone mission for the operator. You get the mission text, the
+checklist with its final state, the move log and the photos the drone took (each with the caption the pilot gave). Look
+at every photo and describe what is really in it: the object, the side/angle, notable details (colour, shape, signs,
+surroundings). Do not invent things that are not visible; if a photo does not show what its caption claims, say so.
+Reply with ONE JSON object only:
+{"title": "<report title>",
+ "summary": "<3-6 sentences: what was done, what was seen, what is missing if anything>",
+ "photos": [{"n": 1, "description": "<2 sentences about this photo>"}, ...],
+ "verdict": "completed" | "partial" | "failed"}"""
+
+
+def mission_report(mission_text: str, checklist: list[dict[str, Any]], photos: list[dict[str, Any]],
+                   log_lines: list[str], *, outcome: str, miner_text: str = "", model: str | None = None,
+                   timeout: float = 75.0) -> tuple[dict[str, Any], dict[str, Any]]:
+    """photos: [{"n", "caption", "step", "jpeg_b64"}]."""
+    model = model or os.environ.get("ORGANIC_JUDGE_MODEL", DEFAULT_JUDGE_MODEL)
+    head = (f"Mission: {mission_text.strip()[:1200]}\nOutcome: {outcome}\nChecklist:\n"
+            + checklist_text({"checklist": checklist}) + "\nMoves:\n" + "\n".join(log_lines[-40:])
+            + (f"\nPilot's own closing note: {miner_text[:600]}" if miner_text else ""))
+    content: list[dict[str, Any]] = [{"type": "text", "text": head}]
+    for p in photos[:10]:
+        content += [{"type": "text", "text": f"Photo #{p.get('n')} (move {p.get('step')}), caption: {p.get('caption')}"},
+                    _img(str(p["jpeg_b64"]))]
+    raw, meta = chat(model, [{"role": "system", "content": MISSION_REPORT_SYSTEM}, {"role": "user", "content": content}],
+                     max_tokens=1600, temperature=0.2, timeout=timeout)
+    s = raw.strip()
+    obj = json.loads(s[s.find("{"):s.rfind("}") + 1])
+    descr = {}
+    for p in obj.get("photos") or []:
+        try:
+            descr[int(p.get("n"))] = " ".join(str(p.get("description") or "").split())[:500]
+        except (TypeError, ValueError):
+            continue
+    v = str(obj.get("verdict") or "partial")
+    return {"title": " ".join(str(obj.get("title") or "").split())[:120],
+            "summary": " ".join(str(obj.get("summary") or "").split())[:1500],
+            "photos": [{"n": p.get("n"), "description": descr.get(int(p.get("n")), "")} for p in photos],
+            "verdict": v if v in ("completed", "partial", "failed") else "partial"}, meta
 
 
 def b64_of_file(path: str) -> str:

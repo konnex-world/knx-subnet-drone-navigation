@@ -1,0 +1,72 @@
+"""Mission-mode plans (konnex/051): orbit / look_at / photo / report parsing, geometry, hard safety. Pure Python."""
+import math
+import sys
+import types
+
+import pytest
+
+try:  # the CPU test runner may not have bittensor installed: plan.py only needs the package import to succeed
+    import bittensor  # noqa: F401
+except ImportError:
+    bt = types.ModuleType("bittensor")
+    bt.Synapse = type("Synapse", (), {})
+    sys.modules["bittensor"] = bt
+
+from template.organic.plan import hard_safety, parse_plan, waypoints  # noqa: E402
+
+POSE = {"x": 0.0, "y": 0.0, "z": 60.0, "yaw": 0.0}
+
+
+def test_orbit_arc_keeps_radius_and_faces_centre():
+    p = parse_plan({"motion_kind": "orbit", "center_forward_m": 60, "center_right_m": 0, "angle_deg": 90})
+    wps = waypoints(p, POSE)
+    assert len(wps) == 6
+    for w in wps:
+        assert math.isclose(math.hypot(w["x"] - 60, w["y"]), 60, abs_tol=1e-6)
+        assert math.isclose(math.atan2(0 - w["y"], 60 - w["x"]), w["yaw"], abs_tol=1e-6)
+    assert wps[-1]["y"] < 0  # + angle: the drone slides to its right (y < 0 for yaw 0)
+
+
+def test_orbit_negative_angle_goes_left_and_climbs():
+    p = parse_plan({"motion_kind": "orbit", "center_forward_m": 40, "center_right_m": 10, "angle_deg": -60, "up_m": 12})
+    wps = waypoints(p, POSE)
+    assert wps[-1]["y"] > 0 and math.isclose(wps[-1]["z"], 72, abs_tol=1e-6)
+
+
+def test_orbit_radius_and_angle_clamped():
+    p = parse_plan({"motion_kind": "orbit", "center_forward_m": 3, "center_right_m": 0, "angle_deg": 400})
+    assert any("radius" in n for n in p.notes) and p.angle_deg == 180
+    with pytest.raises(ValueError):
+        parse_plan({"motion_kind": "orbit", "center_forward_m": 30, "angle_deg": 1})
+
+
+def test_orbit_hard_safety_ground_and_area():
+    p = parse_plan({"motion_kind": "orbit", "center_forward_m": 60, "center_right_m": 0, "angle_deg": 90, "up_m": -30})
+    assert hard_safety(p, {**POSE, "z": 20}, None)
+    p = parse_plan({"motion_kind": "orbit", "center_forward_m": 200, "angle_deg": 180})
+    assert hard_safety(p, {**POSE, "x": 800}, None)
+
+
+def test_look_at_turns_towards_target():
+    p = parse_plan({"motion_kind": "look_at", "target_forward_m": 10, "target_right_m": 10})
+    assert math.isclose(waypoints(p, POSE)[0]["yaw"], -math.pi / 4)
+    with pytest.raises(ValueError):
+        parse_plan({"motion_kind": "look_at", "target_forward_m": 50, "target_right_m": 0})
+
+
+def test_photo_report_terminal_flags():
+    assert parse_plan({"motion_kind": "photo", "caption": "north facade"}).caption == "north facade"
+    assert not parse_plan({"motion_kind": "photo", "caption": "x"}).terminal
+    assert parse_plan({"motion_kind": "report", "report_text": "done"}).terminal
+    for bad in ({"motion_kind": "photo"}, {"motion_kind": "report"}):
+        with pytest.raises(ValueError):
+            parse_plan(bad)
+
+
+def test_roundtrip_through_to_dict():
+    for raw in ({"motion_kind": "orbit", "center_forward_m": 50, "center_right_m": -5, "angle_deg": 90, "up_m": 4},
+                {"motion_kind": "look_at", "target_forward_m": 20, "target_right_m": 20},
+                {"motion_kind": "photo", "caption": "east side"}, {"motion_kind": "report", "report_text": "ok"}):
+        p = parse_plan(raw)
+        q = parse_plan(p.to_dict())
+        assert q.kind == p.kind and q.summary() == p.summary()

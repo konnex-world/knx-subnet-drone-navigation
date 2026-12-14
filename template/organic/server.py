@@ -8,6 +8,11 @@ Endpoints (``Authorization: Bearer $ORGANIC_API_TOKEN``):
   GET  /organic/health
   POST /organic/step   one macro move: query miners -> hard safety rules -> LLM judge -> winner
   POST /organic/audit  proof-of-execution verdict for a finished command (first vs last frame + move log)
+  POST /organic/mission/plan    mission mode (konnex/051): mission text + first frame -> checklist (judge LLM)
+  POST /organic/mission/report  mission mode: photos + checklist + move log -> per-photo descriptions, summary (judge LLM)
+  /organic/step also takes "mission": {checklist, photos, start_pose, ...} + "recent_frames_b64": the miners then see the
+  whole mission context, the judge updates the checklist (response "checklist") and a "report" plan is rejected while a
+  required item is open, unless the move budget is nearly used up.
 
 Exposed only through nginx :30443 ``/drone-organic/`` on konnex-app; the container port is bound to 172.17.0.1.
 
@@ -33,7 +38,7 @@ import bittensor as bt
 from fastapi import FastAPI, HTTPException, Request
 
 from template.organic import llm
-from template.organic.plan import PROTOCOL, default_limits, hard_safety, parse_plan, waypoints
+from template.organic.plan import MISSION_ONLY_KINDS, MOTION_KINDS, PROTOCOL, default_limits, hard_safety, parse_plan, waypoints
 from template.protocol import DroneMacroSynapse
 
 _BIND_LOCAL = {"0.0.0.0", "::", "[::]", "127.0.0.1", ""}
@@ -140,12 +145,25 @@ class OrganicService:
         limits = {**default_limits(), **(body.get("limits") or {})}
         pose = body.get("pose") or None
         history = body.get("history") or []
+        mission = body.get("mission") if isinstance(body.get("mission"), dict) else None
+        recent = [str(x) for x in (body.get("recent_frames_b64") or []) if x][-3:] if mission else []
+        if mission:
+            mission = {k: mission.get(k) for k in ("title", "checklist", "photos", "start_pose", "distance_from_start_m")}
+            mission["checklist"] = [{"id": str(c.get("id")), "text": str(c.get("text") or "")[:200],
+                                     "required": bool(c.get("required", True)), "done": bool(c.get("done")),
+                                     "final": bool(c.get("final"))}
+                                    for c in (mission.get("checklist") or []) if isinstance(c, dict)][:12]
+            mission["photos"] = [{"n": p.get("n"), "caption": str(p.get("caption") or "")[:200], "step": p.get("step")}
+                                 for p in (mission.get("photos") or []) if isinstance(p, dict)][-12:]
+        keep = 14 if mission else 10
         syn = DroneMacroSynapse(
             instruction=instruction, task_id=str(body.get("task_id") or secrets.token_hex(6))[:64],
             step_index=int(body.get("step_index") or 0), max_steps=int(body.get("max_steps") or 6),
             frame_jpeg_b64=frame, ref_frame_jpeg_b64=body.get("ref_frame_jpeg_b64") or None,
-            history_json=json.dumps(history[-10:], ensure_ascii=True),
+            history_json=json.dumps(history[-keep:], ensure_ascii=True),
             pose_json=json.dumps(pose) if pose else None, limits_json=json.dumps(limits),
+            mission_json=json.dumps(mission, ensure_ascii=True) if mission else None,
+            recent_frames_json=json.dumps(recent, ensure_ascii=True) if recent else None,
         )
         # Signing + serialising the frame for ~50 axons costs seconds on this CPU, so a step only goes to miners
         # known to serve the synapse; the capability probe (no LLM call) re-runs every ORGANIC_DISCOVER_S.
@@ -174,13 +192,15 @@ class OrganicService:
             else:
                 try:
                     plan = parse_plan(getattr(r, "plan_json", None) or "", limits)
+                    if plan.kind in MISSION_ONLY_KINDS and not mission:
+                        raise ValueError(f"{plan.kind} is only available in mission mode")
                     row["plan"] = plan.to_dict()
                     row["_plan"] = plan
                     row["confidence"] = plan.confidence
                     bad = hard_safety(plan, pose, limits)
                     if bad:
                         row["rejected"] = "; ".join(bad)
-                    if pose and plan.kind in ("world_delta", "discrete"):
+                    if pose and plan.kind in MOTION_KINDS:
                         end = waypoints(plan, pose)[-1]
                         row["plan"]["predicted_end"] = {k: round(v, 2) for k, v in end.items()}
                 except (ValueError, json.JSONDecodeError) as e:
@@ -197,7 +217,7 @@ class OrganicService:
                 verdict, judge_meta = await asyncio.to_thread(
                     llm.judge_candidates, instruction, frame,
                     [{"index": i, "plan": c["plan"]} for i, c in enumerate(cands)],
-                    history=history, pose=pose, model=self.judge_model)
+                    history=history, pose=pose, model=self.judge_model, mission=mission)
             except Exception as e:  # noqa: BLE001
                 judge_meta = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
             if verdict:
@@ -221,6 +241,25 @@ class OrganicService:
                 reason = "judge unavailable; highest confidence x (0.5 + incentive)"
         else:
             reason = "no usable plan from miners" if rows else "no miner serves drone-nav-v1-macro right now"
+        checklist_out = None
+        if mission:
+            done = {c["id"] for c in mission["checklist"] if c["done"]}
+            if verdict and verdict.get("checklist_done") is not None:
+                done |= set(verdict["checklist_done"])  # items already done stay done
+            checklist_out = [{**c, "done": c["id"] in done} for c in mission["checklist"]]
+            missing = [c for c in checklist_out if c["required"] and not c["done"] and not c.get("final")]
+            budget_left = int(syn.max_steps) - int(syn.step_index) - 1
+            if chosen and chosen["_plan"].kind == "report" and missing and budget_left > 2:
+                why = "mission not finished, still open: " + "; ".join(f"{c['id']} {c['text'][:60]}" for c in missing)
+                chosen["rejected"] = why
+                alt = [c for c in cands if c is not chosen and "rejected" not in c
+                       and (not c.get("judge") or c["judge"]["safety"] >= self.min_safety)]
+                if alt:
+                    chosen = max(alt, key=lambda c: (c.get("judge") or {}).get("overall", c["confidence"] * 100))
+                    reason = "report rejected (" + why + "); next best proposal"
+                else:
+                    chosen = None
+                    reason = "report rejected (" + why + "); no other usable proposal"
         for r in rows:
             r.pop("_plan", None)
         out = {
@@ -232,6 +271,10 @@ class OrganicService:
             "timing_ms": {"miners": int((t_miners - t_start) * 1000), "total": int((time.time() - t_start) * 1000)},
             "validator_uid": getattr(self.v, "uid", None), "validator_hotkey": self.v.wallet.hotkey.ss58_address,
         }
+        if checklist_out is not None:
+            out["checklist"] = checklist_out
+            out["progress"] = (verdict or {}).get("progress") or ""
+            out["done_count"] = sum(1 for c in checklist_out if c["done"])
         self.stats["steps"] += 1
         self.stats["last_step"] = time.time()
         self._journal({"t": time.time(), "kind": "step", "task_id": syn.task_id, "step": syn.step_index,
@@ -241,6 +284,29 @@ class OrganicService:
                                         "judge": r.get("judge")} for r in rows],
                        "timing_ms": out["timing_ms"]})
         return out
+
+    async def mission_plan(self, body: dict[str, Any]) -> dict[str, Any]:
+        text = str(body.get("mission") or "").strip()
+        if len(text) < 5:
+            raise ValueError("mission text is required")
+        res, meta = await asyncio.to_thread(llm.mission_plan, text, body.get("frame_jpeg_b64") or None,
+                                            model=self.judge_model)
+        self._journal({"t": time.time(), "kind": "mission_plan", "task_id": body.get("task_id"), "mission": text[:200],
+                       "items": len(res["checklist"])})
+        return {**res, "judge_model": self.judge_model, "latency_ms": meta.get("latency_ms"),
+                "cost_usd": meta.get("cost_usd"), "validator_hotkey": self.v.wallet.hotkey.ss58_address}
+
+    async def mission_report(self, body: dict[str, Any]) -> dict[str, Any]:
+        photos = [{"n": p.get("n"), "caption": str(p.get("caption") or "")[:200], "step": p.get("step"),
+                   "jpeg_b64": str(p["jpeg_b64"])} for p in (body.get("photos") or []) if p.get("jpeg_b64")][:10]
+        res, meta = await asyncio.to_thread(
+            llm.mission_report, str(body.get("mission") or ""), body.get("checklist") or [], photos,
+            [str(x) for x in (body.get("log_lines") or [])][:60], outcome=str(body.get("outcome") or ""),
+            miner_text=str(body.get("miner_text") or ""), model=self.judge_model)
+        self._journal({"t": time.time(), "kind": "mission_report", "task_id": body.get("task_id"),
+                       "photos": len(photos), "verdict": res["verdict"]})
+        return {**res, "judge_model": self.judge_model, "latency_ms": meta.get("latency_ms"),
+                "cost_usd": meta.get("cost_usd"), "validator_hotkey": self.v.wallet.hotkey.ss58_address}
 
     async def audit(self, body: dict[str, Any]) -> dict[str, Any]:
         v, meta = await asyncio.to_thread(
@@ -299,6 +365,22 @@ def _app(svc: OrganicService):
         auth(req)
         try:
             return await svc.audit(await req.json())
+        except (KeyError, ValueError, llm.LLMError) as e:
+            raise HTTPException(400, str(e)[:300]) from e
+
+    @app.post("/organic/mission/plan")
+    async def mission_plan(req: Request):
+        auth(req)
+        try:
+            return await svc.mission_plan(await req.json())
+        except (KeyError, ValueError, llm.LLMError) as e:
+            raise HTTPException(400, str(e)[:300]) from e
+
+    @app.post("/organic/mission/report")
+    async def mission_report(req: Request):
+        auth(req)
+        try:
+            return await svc.mission_report(await req.json())
         except (KeyError, ValueError, llm.LLMError) as e:
             raise HTTPException(400, str(e)[:300]) from e
 

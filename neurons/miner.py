@@ -492,6 +492,8 @@ class Miner(BaseMinerNeuron):
                 limits=_loads(synapse.limits_json, {}) or None,
                 ref_frame_b64=synapse.ref_frame_jpeg_b64,
                 timeout=float(os.environ.get("ORGANIC_MINER_LLM_TIMEOUT_S", "20")),
+                mission=_loads(getattr(synapse, "mission_json", None), {}) or None,
+                recent_frames_b64=_loads(getattr(synapse, "recent_frames_json", None), []) or None,
             )
         except Exception as e:  # noqa: BLE001
             synapse.miner_error = f"{type(e).__name__}: {str(e)[:200]}"

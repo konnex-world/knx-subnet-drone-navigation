@@ -101,9 +101,11 @@ class DroneMacroSynapse(bt.Synapse):
       - history_json: [{"summary", "motion_kind", "explain"}] moves already flown for this command
       - pose_json: {"x", "y", "z", "yaw"} metres / radians (z = altitude), optional
       - limits_json: per-move clamps and flight envelope (see template.organic.plan.default_limits)
+      - mission_json / recent_frames_json: mission mode (konnex/051), see the fields below; absent for quick commands
 
     Miner -> validator:
-      - plan_json: ONE macro move, schema in template.organic.plan (world_delta | discrete | exit | send_to_user)
+      - plan_json: ONE macro move, schema in template.organic.plan (world_delta | discrete | exit | send_to_user;
+        mission mode also orbit | look_at | photo | report)
       - confidence: 0..1
       - model: name of the policy that produced the plan (shown in the public feed)
       - miner_error: non-empty when the miner failed
@@ -119,6 +121,10 @@ class DroneMacroSynapse(bt.Synapse):
     history_json: typing.Optional[str] = None
     pose_json: typing.Optional[str] = None
     limits_json: typing.Optional[str] = None
+    # mission mode (konnex/051): {"mode","title","checklist":[{id,text,required,done}],"photos":[{n,caption,step}],
+    # "start_pose","distance_from_start_m"}; and the last few frames (small JPEGs, oldest first) as a JSON list of base64
+    mission_json: typing.Optional[str] = None
+    recent_frames_json: typing.Optional[str] = None
 
     plan_json: typing.Optional[str] = None
     confidence: typing.Optional[float] = None
