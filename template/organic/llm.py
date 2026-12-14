@@ -303,8 +303,9 @@ next macro move for the same camera frame and operator command. Score EVERY prop
   overall    - your combined verdict (safety dominates: an unsafe move cannot have overall > safety)
 Pick best_index = the single proposal to execute. If every proposal is unsafe, set best_index to -1.
 Reply with ONE JSON object only:
-{"scores": [{"index": 0, "overall": 0, "safety": 0, "task_match": 0, "speed": 0, "note": "<short>"}, ...],
- "best_index": 0, "summary": "<one or two sentences: why the winner>"}"""
+{"scores": [{"index": 0, "overall": 0, "safety": 0, "task_match": 0, "speed": 0, "note": "<max 8 words>"}, ...],
+ "best_index": 0, "summary": "<max 20 words: why the winner>"}
+Be terse: the answer is parsed by a machine and every extra word costs seconds."""
 
 
 JUDGE_MISSION = """
@@ -314,7 +315,7 @@ the current camera frame and the distance from the start point. Mark an item don
 (a photo item is done only when a photo with a matching caption exists; "come back" only when the drone is within
 ~40 m of the start point). Items already done stay done. Add to the JSON answer:
   "checklist_done": ["<ids of ALL items that are done now, including earlier ones>"],
-  "progress": "<one short sentence: where the mission stands and what is next>"
+  "progress": "<max 20 words: where the mission stands and what is next>"
 Proposal kinds specific to missions: shoot (the system flies to a compass side of the target and photographs it: good when the
 target is in the frame and that side is still missing), return_start (fly back to the start: only after the photos),
 orbit (arc around a centre, camera stays on it), look_at, photo (snapshot of the
