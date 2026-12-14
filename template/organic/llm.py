@@ -396,6 +396,18 @@ def audit_execution(instruction: str, first_b64: str, last_b64: str, log_lines: 
 
 # ------------------------------------------------------------------ mission: checklist at the start, report at the end
 
+def first_json(raw: str) -> dict[str, Any]:
+    """First complete JSON object of a model answer (ignores text or a second object after it)."""
+    s = raw.strip()
+    i = s.find("{")
+    if i < 0:
+        raise ValueError("no JSON object in the answer")
+    obj, _ = json.JSONDecoder().raw_decode(s[i:])
+    if not isinstance(obj, dict):
+        raise ValueError("the answer is not a JSON object")
+    return obj
+
+
 def strong_model() -> str:
     """Strong judge (checklist, photo checks, final report); routine steps use the faster ORGANIC_JUDGE_MODEL."""
     return os.environ.get("ORGANIC_JUDGE_STRONG_MODEL") or os.environ.get("ORGANIC_JUDGE_MODEL", DEFAULT_JUDGE_MODEL)
@@ -421,8 +433,7 @@ def mission_plan(mission_text: str, frame_b64: str | None, *, model: str | None 
         content += [{"type": "text", "text": "First camera frame:"}, _img(frame_b64)]
     raw, meta = chat(model, [{"role": "system", "content": MISSION_PLAN_SYSTEM}, {"role": "user", "content": content}],
                      max_tokens=900, temperature=0.1, timeout=timeout)
-    s = raw.strip()
-    obj = json.loads(s[s.find("{"):s.rfind("}") + 1])
+    obj = first_json(raw)
     items = []
     for i, c in enumerate(obj.get("checklist") or [], 1):
         if isinstance(c, dict) and str(c.get("text") or "").strip():
@@ -469,8 +480,7 @@ def mission_report(mission_text: str, checklist: list[dict[str, Any]], photos: l
                     _img(str(p["jpeg_b64"]))]
     raw, meta = chat(model, [{"role": "system", "content": MISSION_REPORT_SYSTEM}, {"role": "user", "content": content}],
                      max_tokens=1600, temperature=0.2, timeout=timeout)
-    s = raw.strip()
-    obj = json.loads(s[s.find("{"):s.rfind("}") + 1])
+    obj = first_json(raw)
     descr = {}
     for p in obj.get("photos") or []:
         try:
@@ -501,7 +511,10 @@ The photo is good (ok=true) only if target_visible and large and centred and uno
 from above), "left"/"right" (the target is off to that side of the frame; move the camera that way), "find_target" (the
 target is not in the photo at all). Reply with ONE JSON object only:
 {"ok": true|false, "target_visible": bool, "large": bool, "centred": bool, "unobstructed": bool,
- "advice": "none|closer|farther|higher|lower|left|right|find_target", "explain": "<one sentence>"}"""
+ "advice": "none|closer|farther|higher|lower|left|right|find_target", "explain": "<one sentence>",
+ "target_u": <0..1 horizontal position of the middle of the target in the photo, 0 = left edge; null if not visible>,
+ "target_v": <0..1 vertical position of the middle of the target, 0 = top edge; null if not visible>,
+ "target_width_frac": <0..1 share of the photo width the target covers; null if not visible>}"""
 
 
 def check_photo(mission_text: str, caption: str, target: str, facts: str, photo_b64: str, *,
@@ -512,8 +525,7 @@ def check_photo(mission_text: str, caption: str, target: str, facts: str, photo_
                                  f"Flight-log facts: {facts[:400]}\nThe photo:"}, _img(photo_b64)]
     raw, meta = chat(model, [{"role": "system", "content": PHOTO_CHECK_SYSTEM}, {"role": "user", "content": content}],
                      max_tokens=300, temperature=0.1, timeout=timeout)
-    s = raw.strip()
-    obj = json.loads(s[s.find("{"):s.rfind("}") + 1])
+    obj = first_json(raw)
     adv = str(obj.get("advice") or "none")
     if adv not in ("none", "closer", "farther", "higher", "lower", "left", "right", "find_target"):
         adv = "none"
@@ -521,4 +533,14 @@ def check_photo(mission_text: str, caption: str, target: str, facts: str, photo_
     return {"ok": ok, "target_visible": bool(obj.get("target_visible")), "large": bool(obj.get("large")),
             "centred": bool(obj.get("centred")), "unobstructed": bool(obj.get("unobstructed", True)),
             "advice": "none" if ok else (adv if adv != "none" else "closer"),
-            "explain": " ".join(str(obj.get("explain") or "").split())[:300]}, meta
+            "explain": " ".join(str(obj.get("explain") or "").split())[:300],
+            "target_u": _unit(obj.get("target_u")), "target_v": _unit(obj.get("target_v")),
+            "target_width_frac": _unit(obj.get("target_width_frac"))}, meta
+
+
+def _unit(v: Any) -> float | None:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(x, 3) if 0.0 <= x <= 1.0 else None
