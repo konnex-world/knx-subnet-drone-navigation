@@ -100,7 +100,7 @@ MISSION_ACTIONS = """
 MISSION MODE. The operator gave a multi-step MISSION, not a one-off command. You get the mission text, a CHECKLIST
 (done / still to do), the photos already taken, the moves flown so far with their results and the last camera frames.
 Plan the NEXT move that advances the first unfinished checklist item. Extra actions you may use:
-  PREFERRED way to name a target for orbit / look_at: point at it in the CURRENT frame (the frame is 768x432, 90 degree
+  PREFERRED way to name a target for orbit / look_at: point at it in the CURRENT frame (a 16:9 frame, 90 degree
   horizontal field of view): "target_u": <0..1 from the left edge>, "target_v": <0..1 from the top edge> = the middle of
   the target building (not its roof edge), and "target_dist_m": <straight-line distance to that point in metres,
   estimate it from the apparent size: a 20-storey tower is ~70 m tall, a block ~100 m long>. The system converts it to
@@ -118,6 +118,17 @@ Plan the NEXT move that advances the first unfinished checklist item. Extra acti
       turn in place AND tilt the camera towards a point (same convention, target_up_m negative = below you)
   SAVE MOVES: any world_delta / orbit / look_at may carry "photo_caption": "<what the photo shows>": the photo is taken
   right AFTER that move ends (e.g. an orbit of 90 degrees with the photo of the new side). Use it: moves are limited.
+  {"motion_kind": "shoot", "side": "north|east|south|west", "target_u": <0..1>, "target_v": <0..1>, "target_dist_m": <m>, "caption": "<what the photo will show>", "confidence": ..., "explain": ...}
+      BEST WAY TO PHOTOGRAPH A SIDE: the system itself flies to the requested compass side of the target at a safe distance
+      and altitude (above the surrounding roofs, then down towards the side), aims the camera at the target, takes the photo
+      and checks it (target large, centred, side plausible); if the view is bad it corrects and retakes. You only point at
+      the target in the CURRENT frame (target_u/target_v = its middle, target_dist_m = distance to it) and name the side.
+      north = the heading at the start, east = 90 deg to the right of it, south = opposite, west = left. One shoot per side.
+      The result of the move tells you whether the photo was taken. Before the first shoot make sure the target is in the
+      frame and not too far (fly towards it until it is clearly visible, ideally within 100-150 m).
+  {"motion_kind": "return_start", "confidence": ..., "explain": ...}
+      fly back to the start point of the mission (the system climbs above the roofs, flies there and descends). Use it for
+      checklist items such as "come back to where you started".
   {"motion_kind": "photo", "caption": "<what is in the frame, which side/angle>", "confidence": ..., "explain": ...}
       take a photo of the CURRENT view (no movement). Make it only when the target is clearly in the frame; the caption
       is the evidence: name the object and the side or angle ("south facade of the green-dome building").
@@ -126,6 +137,9 @@ Plan the NEXT move that advances the first unfinished checklist item. Extra acti
       honestly what is missing). The system attaches the photos and writes per-photo descriptions.
 Mission rules:
 - In mission mode finish with "report", never with "exit".
+- Preferred flow for "photograph a building from N sides": 1) climb / fly towards it until it is clearly in view;
+  2) one "shoot" per side (the system does the geometry and quality control); 3) "return_start" if asked to come back;
+  4) "report". Do not use orbit / world_delta for the photographs when "shoot" can do it.
 - One action per answer. Move around the target in steps, check the new frame, then photo. Do not take two
   photos of the same side. Do not repeat a move that was blocked or did not help: change the radius or the altitude.
 - Tall towers here reach 200 m. If an orbit was blocked, the next one must be 40+ m higher and/or have a bigger radius
@@ -195,7 +209,9 @@ def photos_text(mission: dict[str, Any] | None) -> str:
         q = p.get("pose")
         return (f" [taken at x {q['x']:.0f}, y {q['y']:.0f}, alt {q['z']:.0f} m, heading {math.degrees(q['yaw']):.0f} deg]"
                 if isinstance(q, dict) and all(k in q for k in ("x", "y", "z", "yaw")) else "")
-    return "\n".join(f"  #{p.get('n')} (move {p.get('step')}): {p.get('caption')}{at(p)}" for p in ph) or "  (none yet)"
+    def tag(p):
+        return (f" [side: {p['side']}, quality check {'passed' if p.get('checked') else 'FAILED - reshoot'}]" if p.get("side") else "")
+    return "\n".join(f"  #{p.get('n')} (move {p.get('step')}): {p.get('caption')}{tag(p)}{at(p)}" for p in ph) or "  (none yet)"
 
 
 def mission_block(mission: dict[str, Any], pose: dict[str, Any] | None) -> str:
@@ -299,7 +315,9 @@ the current camera frame and the distance from the start point. Mark an item don
 ~40 m of the start point). Items already done stay done. Add to the JSON answer:
   "checklist_done": ["<ids of ALL items that are done now, including earlier ones>"],
   "progress": "<one short sentence: where the mission stands and what is next>"
-Proposal kinds specific to missions: orbit (arc around a centre, camera stays on it), look_at, photo (snapshot of the
+Proposal kinds specific to missions: shoot (the system flies to a compass side of the target and photographs it: good when the
+target is in the frame and that side is still missing), return_start (fly back to the start: only after the photos),
+orbit (arc around a centre, camera stays on it), look_at, photo (snapshot of the
 CURRENT view: score task_match by whether the caption is true for the frame and adds a new item/side), report
 (finish: task_match above 30 only if every REQUIRED item is done; otherwise score it low). A move that repeats a
 blocked or useless move gets a low task_match."""
@@ -378,6 +396,11 @@ def audit_execution(instruction: str, first_b64: str, last_b64: str, log_lines: 
 
 # ------------------------------------------------------------------ mission: checklist at the start, report at the end
 
+def strong_model() -> str:
+    """Strong judge (checklist, photo checks, final report); routine steps use the faster ORGANIC_JUDGE_MODEL."""
+    return os.environ.get("ORGANIC_JUDGE_STRONG_MODEL") or os.environ.get("ORGANIC_JUDGE_MODEL", DEFAULT_JUDGE_MODEL)
+
+
 MISSION_PLAN_SYSTEM = """You are the validator's judge of a drone-control subnet. The operator gave a multi-step mission for
 a camera drone flying over a city. Turn it into a short CHECKLIST that the miners follow and you grade step by step.
 Rules: 3 to 8 items, each one observable (a place reached, a photo of a named side, a return, the final report); one
@@ -392,7 +415,7 @@ Reply with ONE JSON object only:
 
 def mission_plan(mission_text: str, frame_b64: str | None, *, model: str | None = None,
                  timeout: float = 40.0) -> tuple[dict[str, Any], dict[str, Any]]:
-    model = model or os.environ.get("ORGANIC_JUDGE_MODEL", DEFAULT_JUDGE_MODEL)
+    model = model or strong_model()
     content: list[dict[str, Any]] = [{"type": "text", "text": f"Mission: {mission_text.strip()[:1200]}"}]
     if frame_b64:
         content += [{"type": "text", "text": "First camera frame:"}, _img(frame_b64)]
@@ -417,7 +440,13 @@ def mission_plan(mission_text: str, frame_b64: str | None, *, model: str | None 
 MISSION_REPORT_SYSTEM = """You write the final REPORT of a drone mission for the operator. You get the mission text, the
 checklist with its final state, the move log and the photos the drone took (each with the caption the pilot gave). Look
 at every photo and describe what is really in it: the object, the side/angle, notable details (colour, shape, signs,
-surroundings). Do not invent things that are not visible; if a photo does not show what its caption claims, say so.
+surroundings). Do not invent things that are not visible; if a photo does not show what its caption claims, say so. Some photos come
+with "geometry facts" from the flight log: the compass side of the target the camera was on and the facing direction
+(north = the heading at the start). Trust those facts for WHICH side a photo shows (you cannot see the compass), and
+judge from the picture only whether the target is really there and well framed.
+Verdict rules: "completed" when every required checklist item is done and the photos show the target clearly from the
+requested sides; "partial" if a requested photo/side is missing or does not show the target; "failed" if the mission
+was not carried out.
 Reply with ONE JSON object only:
 {"title": "<report title>",
  "summary": "<3-6 sentences: what was done, what was seen, what is missing if anything>",
@@ -428,14 +457,15 @@ Reply with ONE JSON object only:
 def mission_report(mission_text: str, checklist: list[dict[str, Any]], photos: list[dict[str, Any]],
                    log_lines: list[str], *, outcome: str, miner_text: str = "", model: str | None = None,
                    timeout: float = 75.0) -> tuple[dict[str, Any], dict[str, Any]]:
-    """photos: [{"n", "caption", "step", "jpeg_b64"}]."""
-    model = model or os.environ.get("ORGANIC_JUDGE_MODEL", DEFAULT_JUDGE_MODEL)
+    """photos: [{"n", "caption", "step", "jpeg_b64", "facts"}]."""
+    model = model or strong_model()
     head = (f"Mission: {mission_text.strip()[:1200]}\nOutcome: {outcome}\nChecklist:\n"
             + checklist_text({"checklist": checklist}) + "\nMoves:\n" + "\n".join(log_lines[-40:])
             + (f"\nPilot's own closing note: {miner_text[:600]}" if miner_text else ""))
     content: list[dict[str, Any]] = [{"type": "text", "text": head}]
     for p in photos[:10]:
-        content += [{"type": "text", "text": f"Photo #{p.get('n')} (move {p.get('step')}), caption: {p.get('caption')}"},
+        content += [{"type": "text", "text": f"Photo #{p.get('n')} (move {p.get('step')}), caption: {p.get('caption')}"
+                     + (f"\nGeometry facts from the flight log (reliable): {p.get('facts')}" if p.get("facts") else "")},
                     _img(str(p["jpeg_b64"]))]
     raw, meta = chat(model, [{"role": "system", "content": MISSION_REPORT_SYSTEM}, {"role": "user", "content": content}],
                      max_tokens=1600, temperature=0.2, timeout=timeout)
@@ -457,3 +487,38 @@ def mission_report(mission_text: str, checklist: list[dict[str, Any]], photos: l
 def b64_of_file(path: str) -> str:
     with open(path, "rb") as f:
         return base64.standard_b64encode(f.read()).decode()
+
+
+PHOTO_CHECK_SYSTEM = """You quality-check ONE photo taken by a mission drone right after it was taken. You get the mission,
+what the pilot says the photo shows (caption), the intended TARGET, the compass side the camera was placed on and the
+facing direction (reliable facts from the flight log; north = the heading at the start of the mission). Decide:
+- target_visible: the intended target (e.g. the building with the green dome) is in the photo;
+- large: the target fills a good part of the frame (at least ~25% of its width or height), not a tiny object far away;
+- centred: the target is roughly in the middle third of the frame, not cut off by the frame edges;
+- unobstructed: no other building or the roof edge hides most of the target.
+The photo is good (ok=true) only if target_visible and large and centred and unobstructed. If not ok pick ONE advice:
+"closer" (too small/far), "farther" (too close, cut off), "higher" (hidden behind roofs or low angle), "lower" (too steep
+from above), "left"/"right" (the target is off to that side of the frame; move the camera that way), "find_target" (the
+target is not in the photo at all). Reply with ONE JSON object only:
+{"ok": true|false, "target_visible": bool, "large": bool, "centred": bool, "unobstructed": bool,
+ "advice": "none|closer|farther|higher|lower|left|right|find_target", "explain": "<one sentence>"}"""
+
+
+def check_photo(mission_text: str, caption: str, target: str, facts: str, photo_b64: str, *,
+                model: str | None = None, timeout: float = 30.0) -> tuple[dict[str, Any], dict[str, Any]]:
+    model = model or strong_model()
+    content: list[dict[str, Any]] = [
+        {"type": "text", "text": f"Mission: {mission_text.strip()[:600]}\nIntended target: {target[:200]}\nCaption: {caption[:200]}\n"
+                                 f"Flight-log facts: {facts[:400]}\nThe photo:"}, _img(photo_b64)]
+    raw, meta = chat(model, [{"role": "system", "content": PHOTO_CHECK_SYSTEM}, {"role": "user", "content": content}],
+                     max_tokens=300, temperature=0.1, timeout=timeout)
+    s = raw.strip()
+    obj = json.loads(s[s.find("{"):s.rfind("}") + 1])
+    adv = str(obj.get("advice") or "none")
+    if adv not in ("none", "closer", "farther", "higher", "lower", "left", "right", "find_target"):
+        adv = "none"
+    ok = bool(obj.get("ok"))
+    return {"ok": ok, "target_visible": bool(obj.get("target_visible")), "large": bool(obj.get("large")),
+            "centred": bool(obj.get("centred")), "unobstructed": bool(obj.get("unobstructed", True)),
+            "advice": "none" if ok else (adv if adv != "none" else "closer"),
+            "explain": " ".join(str(obj.get("explain") or "").split())[:300]}, meta

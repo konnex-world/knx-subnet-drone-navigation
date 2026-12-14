@@ -9,6 +9,7 @@ Endpoints (``Authorization: Bearer $ORGANIC_API_TOKEN``):
   POST /organic/step   one macro move: query miners -> hard safety rules -> LLM judge -> winner
   POST /organic/audit  proof-of-execution verdict for a finished command (first vs last frame + move log)
   POST /organic/mission/plan    mission mode (konnex/051): mission text + first frame -> checklist (judge LLM)
+  POST /organic/mission/check_photo  mission mode: one photo + target + side facts -> ok / advice (strong judge, vision)
   POST /organic/mission/report  mission mode: photos + checklist + move log -> per-photo descriptions, summary (judge LLM)
   /organic/step also takes "mission": {checklist, photos, start_pose, ...} + "recent_frames_b64": the miners then see the
   whole mission context, the judge updates the checklist (response "checklist") and a "report" plan is rejected while a
@@ -55,6 +56,7 @@ class OrganicService:
         self.timeout = float(os.environ.get("ORGANIC_MINER_TIMEOUT_S", "25"))
         self.min_safety = int(os.environ.get("ORGANIC_MIN_SAFETY", "50"))
         self.judge_model = os.environ.get("ORGANIC_JUDGE_MODEL", llm.DEFAULT_JUDGE_MODEL)
+        self.strong_model = llm.strong_model()
         self.dendrite: bt.dendrite | None = None
         # uid -> last seen answering this synapse (status 200) / refusing (404 etc.)
         self.capable: dict[int, float] = {}
@@ -93,8 +95,8 @@ class OrganicService:
                                      deserialize=False)
         return uid, r, (time.time() - t0) * 1000.0
 
-    async def query(self, syn: DroneMacroSynapse, timeout: float, uids: list[int] | None = None
-                    ) -> list[tuple[int, Any, float]]:
+    async def query(self, syn: DroneMacroSynapse, timeout: float, uids: list[int] | None = None,
+                    deadline: float | None = None) -> list[tuple[int, Any, float]]:
         """Query axons (default: every serving one); stop waiting once every known-capable miner answered."""
         uids = self._serving_uids() if uids is None else uids
         tasks = {asyncio.create_task(self._call(u, syn, timeout)): u for u in uids}
@@ -102,6 +104,7 @@ class OrganicService:
         t0 = time.time()
         pending = set(tasks)
         capable = {u for u in uids if u in self.capable}
+        t_second: float | None = None
         while pending:
             done, pending = await asyncio.wait(pending, timeout=0.25, return_when=asyncio.FIRST_COMPLETED)
             for t in done:
@@ -113,6 +116,15 @@ class OrganicService:
             elapsed = time.time() - t0
             if capable and capable <= answered and elapsed > 0.5:
                 break
+            if deadline:  # speed: late miners are skipped once enough usable answers are in
+                usable = [u for u, r, _ in done_res if getattr(getattr(r, "dendrite", None), "status_code", None) == 200
+                          and not getattr(r, "miner_error", None)]
+                if len(usable) >= 2 and t_second is None:
+                    t_second = time.time()
+                if t_second is not None and time.time() - t_second > float(os.environ.get("ORGANIC_STEP_GRACE_S", "1.0")):
+                    break
+                if usable and elapsed > deadline:
+                    break
             if elapsed > timeout + 1:
                 break
         for t in pending:
@@ -154,7 +166,8 @@ class OrganicService:
                                      "final": bool(c.get("final"))}
                                     for c in (mission.get("checklist") or []) if isinstance(c, dict)][:12]
             mission["photos"] = [{"n": p.get("n"), "caption": str(p.get("caption") or "")[:200], "step": p.get("step"),
-                                  "pose": p.get("pose") if isinstance(p.get("pose"), dict) else None}
+                                  "pose": p.get("pose") if isinstance(p.get("pose"), dict) else None,
+                                  "side": str(p.get("side") or "")[:10] or None, "checked": p.get("checked")}
                                  for p in (mission.get("photos") or []) if isinstance(p, dict)][-12:]
         keep = 14 if mission else 10
         syn = DroneMacroSynapse(
@@ -172,7 +185,8 @@ class OrganicService:
             await self.discover()
         timeout = min(float(body.get("timeout_s") or self.timeout), 40.0)
         serving = set(self._serving_uids())
-        raw = await self.query(syn, timeout, uids=[u for u in sorted(self.capable) if u in serving])
+        raw = await self.query(syn, timeout, uids=[u for u in sorted(self.capable) if u in serving],
+                               deadline=float(os.environ.get("ORGANIC_STEP_DEADLINE_S", "0")) or None)
         t_miners = time.time()
         mg = self.v.metagraph
         rows: list[dict[str, Any]] = []
@@ -292,7 +306,7 @@ class OrganicService:
         if len(text) < 5:
             raise ValueError("mission text is required")
         res, meta = await asyncio.to_thread(llm.mission_plan, text, body.get("frame_jpeg_b64") or None,
-                                            model=self.judge_model)
+                                            model=self.strong_model)
         self._journal({"t": time.time(), "kind": "mission_plan", "task_id": body.get("task_id"), "mission": text[:200],
                        "items": len(res["checklist"])})
         return {**res, "judge_model": self.judge_model, "latency_ms": meta.get("latency_ms"),
@@ -300,15 +314,26 @@ class OrganicService:
 
     async def mission_report(self, body: dict[str, Any]) -> dict[str, Any]:
         photos = [{"n": p.get("n"), "caption": str(p.get("caption") or "")[:200], "step": p.get("step"),
-                   "jpeg_b64": str(p["jpeg_b64"])} for p in (body.get("photos") or []) if p.get("jpeg_b64")][:10]
+                   "jpeg_b64": str(p["jpeg_b64"]), "facts": str(p.get("facts") or "")[:400]} for p in (body.get("photos") or []) if p.get("jpeg_b64")][:10]
         res, meta = await asyncio.to_thread(
             llm.mission_report, str(body.get("mission") or ""), body.get("checklist") or [], photos,
             [str(x) for x in (body.get("log_lines") or [])][:60], outcome=str(body.get("outcome") or ""),
-            miner_text=str(body.get("miner_text") or ""), model=self.judge_model)
+            miner_text=str(body.get("miner_text") or ""), model=self.strong_model)
         self._journal({"t": time.time(), "kind": "mission_report", "task_id": body.get("task_id"),
                        "photos": len(photos), "verdict": res["verdict"]})
-        return {**res, "judge_model": self.judge_model, "latency_ms": meta.get("latency_ms"),
+        return {**res, "judge_model": self.strong_model, "latency_ms": meta.get("latency_ms"),
                 "cost_usd": meta.get("cost_usd"), "validator_hotkey": self.v.wallet.hotkey.ss58_address}
+
+    async def mission_check_photo(self, body: dict[str, Any]) -> dict[str, Any]:
+        if not body.get("jpeg_b64"):
+            raise ValueError("jpeg_b64 is required")
+        res, meta = await asyncio.to_thread(
+            llm.check_photo, str(body.get("mission") or ""), str(body.get("caption") or ""), str(body.get("target") or ""),
+            str(body.get("facts") or ""), str(body["jpeg_b64"]), model=self.strong_model)
+        self._journal({"t": time.time(), "kind": "photo_check", "task_id": body.get("task_id"), "ok": res["ok"],
+                       "advice": res["advice"]})
+        return {**res, "judge_model": self.strong_model, "latency_ms": meta.get("latency_ms"),
+                "validator_hotkey": self.v.wallet.hotkey.ss58_address}
 
     async def audit(self, body: dict[str, Any]) -> dict[str, Any]:
         v, meta = await asyncio.to_thread(
@@ -383,6 +408,14 @@ def _app(svc: OrganicService):
         auth(req)
         try:
             return await svc.mission_report(await req.json())
+        except (KeyError, ValueError, llm.LLMError) as e:
+            raise HTTPException(400, str(e)[:300]) from e
+
+    @app.post("/organic/mission/check_photo")
+    async def mission_check_photo(req: Request):
+        auth(req)
+        try:
+            return await svc.mission_check_photo(await req.json())
         except (KeyError, ValueError, llm.LLMError) as e:
             raise HTTPException(400, str(e)[:300]) from e
 

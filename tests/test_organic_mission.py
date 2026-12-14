@@ -104,3 +104,21 @@ def test_pixel_plan_survives_the_miner_roundtrip():
     assert q.px == p.px and q.angle_deg == -90
     resolve_px(q, {"pitch": -10})
     assert "r=" in q.summary() and q.to_dict()["center_forward_m"] > 0
+
+
+def test_shoot_and_return_start_parse():
+    from template.organic.plan import parse_plan, resolve_px
+    p = parse_plan({"motion_kind": "shoot", "side": "East", "target_u": 0.5, "target_v": 0.5, "target_dist_m": 100,
+                    "caption": "east side of the dome building"})
+    assert p.kind == "shoot" and p.side == "east"
+    p = resolve_px(p, {"x": 0, "y": 0, "z": 80, "yaw": 0, "pitch": -6})
+    d = p.to_dict()
+    assert d["motion_kind"] == "shoot" and d["center_forward_m"] > 90 and d["caption"]
+    assert parse_plan({"motion_kind": "return_start"}).kind == "return_start"
+    for bad in ({"motion_kind": "shoot", "side": "up", "caption": "x", "center_forward_m": 50},
+                {"motion_kind": "shoot", "side": "north", "center_forward_m": 50}):
+        try:
+            parse_plan(bad)
+            raise AssertionError("must fail")
+        except ValueError:
+            pass

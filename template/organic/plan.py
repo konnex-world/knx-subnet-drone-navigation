@@ -65,7 +65,9 @@ MIN_ORBIT_R = _f("ORGANIC_MIN_ORBIT_R_M", 8.0)
 MAX_ORBIT_R = _f("ORGANIC_MAX_ORBIT_R_M", 250.0)
 MAX_ORBIT_DEG = _f("ORGANIC_MAX_ORBIT_DEG", 180.0)
 ORBIT_STEP_DEG = 15.0  # one waypoint per 15 degrees of arc
-MISSION_ONLY_KINDS = ("photo", "report")
+MISSION_ONLY_KINDS = ("photo", "report", "shoot", "return_start")
+SIDES = ("north", "east", "south", "west")  # compass, north = the heading at the start of the mission
+SIDE_ALIASES = {"n": "north", "e": "east", "s": "south", "w": "west"}
 MOTION_KINDS = ("world_delta", "discrete", "orbit", "look_at")
 
 
@@ -96,6 +98,7 @@ class Plan:
     px: tuple[float, float, float] | None = None  # (u, v, dist_m): target given as a point in the current frame (resolved with the pose)
     angle_deg: float = 0.0  # orbit: + = counter-clockwise seen from above (the drone slides to its right)
     caption: str = ""  # photo
+    side: str = ""  # shoot: compass side of the target to photograph
     report_text: str = ""  # report
     confidence: float = 0.5
     explain: str = ""
@@ -135,6 +138,10 @@ class Plan:
         if self.kind == "look_at":
             return f"look at the point {self.center_forward_m:.0f} m ahead, {abs(self.center_right_m):.0f} m " \
                    f"{'right' if self.center_right_m > 0 else 'left'}"
+        if self.kind == "shoot":
+            return f"shoot the {self.side} side of the target: " + (self.caption[:90] or "(no caption)")
+        if self.kind == "return_start":
+            return "return to the start point"
         if self.kind == "photo":
             return "photo: " + (self.caption[:100] or "(no caption)")
         if self.kind == "report":
@@ -161,6 +168,12 @@ class Plan:
         if self.kind == "look_at" and self.px is None:
             d.update(target_forward_m=round(self.center_forward_m, 2), target_right_m=round(self.center_right_m, 2),
                      target_up_m=round(self.center_up_m, 1))
+        if self.kind == "shoot":
+            d.update(side=self.side, caption=self.caption[:200])
+            if self.px is not None:
+                d.update(target_u=self.px[0], target_v=self.px[1], target_dist_m=self.px[2])
+            else:
+                d.update(center_forward_m=round(self.center_forward_m, 2), center_right_m=round(self.center_right_m, 2), center_up_m=round(self.center_up_m, 1))
         if self.kind == "photo":
             d["caption"] = self.caption[:200]
         elif self.caption and self.kind in MOTION_KINDS:
@@ -291,6 +304,33 @@ def _parse_plan(raw: Any, limits: dict[str, Any] | None = None) -> Plan:
         if not acts:
             raise ValueError("discrete plan has no motion")
         return Plan("discrete", actions=acts, photo=photo, confidence=conf, explain=explain, notes=notes)
+    if kind == "return_start":
+        return Plan("return_start", confidence=conf, explain=explain, notes=notes)
+    if kind == "shoot":
+        side = str(obj.get("side") or "").strip().lower()
+        side = SIDE_ALIASES.get(side, side)
+        if side not in SIDES:
+            raise ValueError("shoot: side must be one of north, east, south, west")
+        cap = " ".join(str(obj.get("caption") or obj.get("photo_caption") or "").split())[:200]
+        if not cap:
+            raise ValueError("shoot without caption")
+        p = Plan("shoot", confidence=conf, explain=explain, notes=notes)
+        p.side, p.caption = side, cap
+        if obj.get("target_u") is not None and obj.get("target_v") is not None:
+            u, v = _num(obj.get("target_u"), 0.5), _num(obj.get("target_v"), 0.5)
+            dist = _num(obj.get("target_dist_m", obj.get("dist_m")), 0.0)
+            if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+                raise ValueError("target_u / target_v are fractions of the frame, 0..1 (0,0 = top-left)")
+            if dist < 3.0:
+                raise ValueError("target_dist_m is required with target_u / target_v")
+            p.px = (u, v, min(dist, 600.0))
+        else:
+            p.center_forward_m = _num(obj.get("center_forward_m"))
+            p.center_right_m = _num(obj.get("center_right_m"))
+            p.center_up_m = _clamp(_num(obj.get("center_up_m")), 300.0, "center_up_m", notes)
+            if math.hypot(p.center_forward_m, p.center_right_m) < 1.0:
+                raise ValueError("shoot: give the target as target_u/target_v/target_dist_m or center_forward_m/center_right_m")
+        return p
     if kind in ("orbit", "look_at") and obj.get("target_u") is not None and obj.get("target_v") is not None:
         u, v = _num(obj.get("target_u"), 0.5), _num(obj.get("target_v"), 0.5)
         dist = _num(obj.get("target_dist_m", obj.get("dist_m")), 0.0)
@@ -393,7 +433,7 @@ def resolve_px(plan: Plan, pose: dict[str, Any] | None, limits: dict[str, Any] |
             plan.notes.append(f"orbit radius clamped {r:.0f}->{tgt:.0f}")
             k = tgt / max(r, 1e-6)
             plan.center_forward_m, plan.center_right_m = plan.center_forward_m * k, plan.center_right_m * k
-    elif math.hypot(plan.center_forward_m, plan.center_right_m) < 1.0:
+    elif plan.kind == "look_at" and math.hypot(plan.center_forward_m, plan.center_right_m) < 1.0:
         raise ValueError("look_at: the target must be at least 1 m away horizontally")
     return plan
 
