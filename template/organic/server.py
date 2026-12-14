@@ -193,7 +193,7 @@ class OrganicService:
             else:
                 try:
                     plan = parse_plan(getattr(r, "plan_json", None) or "", limits)
-                    if plan.kind in MISSION_ONLY_KINDS and not mission:
+                    if (plan.kind in MISSION_ONLY_KINDS or (plan.caption and plan.kind in MOTION_KINDS)) and not mission:
                         raise ValueError(f"{plan.kind} is only available in mission mode")
                     plan = resolve_px(plan, pose, limits)
                     row["plan"] = plan.to_dict()

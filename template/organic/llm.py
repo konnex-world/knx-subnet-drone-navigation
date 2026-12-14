@@ -116,6 +116,8 @@ Plan the NEXT move that advances the first unfinished checklist item. Extra acti
       building); 90 degrees per move is a good step, so a full circle is four moves with a photo after each.
   {"motion_kind": "look_at", "target_forward_m": <m>, "target_right_m": <m>, "target_up_m": <m>, ...}
       turn in place AND tilt the camera towards a point (same convention, target_up_m negative = below you)
+  SAVE MOVES: any world_delta / orbit / look_at may carry "photo_caption": "<what the photo shows>": the photo is taken
+  right AFTER that move ends (e.g. an orbit of 90 degrees with the photo of the new side). Use it: moves are limited.
   {"motion_kind": "photo", "caption": "<what is in the frame, which side/angle>", "confidence": ..., "explain": ...}
       take a photo of the CURRENT view (no movement). Make it only when the target is clearly in the frame; the caption
       is the evidence: name the object and the side or angle ("south facade of the green-dome building").
@@ -263,8 +265,8 @@ def miner_plan(instruction: str, frame_b64: str, *, model: str | None = None, hi
                          temperature=0.2, timeout=timeout)
         try:
             plan = parse_plan(raw, lim)
-            if not mission and plan.kind in MISSION_ONLY_KINDS:
-                raise ValueError(f"{plan.kind} is only available in mission mode")
+            if not mission and (plan.kind in MISSION_ONLY_KINDS or plan.caption):
+                raise ValueError(f"{plan.kind} / photos are only available in mission mode")
             meta["attempts"] = attempt + 1
             meta["raw"] = raw[:800]
             return plan, meta

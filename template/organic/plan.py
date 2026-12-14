@@ -106,6 +106,10 @@ class Plan:
         return self.kind in ("exit", "send_to_user", "report")
 
     def summary(self) -> str:
+        s = self._summary()
+        return s + (f"; then photo: {self.caption[:80]}" if self.caption and self.kind in MOTION_KINDS else "")
+
+    def _summary(self) -> str:
         if self.kind == "world_delta":
             parts = []
             if abs(self.forward_m) >= 0.05:
@@ -159,6 +163,8 @@ class Plan:
                      target_up_m=round(self.center_up_m, 1))
         if self.kind == "photo":
             d["caption"] = self.caption[:200]
+        elif self.caption and self.kind in MOTION_KINDS:
+            d["photo_caption"] = self.caption[:200]
         if self.kind == "report":
             d["report_text"] = self.report_text[:1500]
         if self.user_message:
@@ -186,6 +192,25 @@ def _clamp(v: float, lim: float, name: str, notes: list[str]) -> float:
 
 
 def parse_plan(raw: Any, limits: dict[str, Any] | None = None) -> Plan:
+    """Parse + normalise a miner answer; a motion may carry ``photo_caption`` (a photo right after it, mission mode)."""
+    plan = _parse_plan(raw, limits)
+    if plan.kind in MOTION_KINDS:
+        obj = raw if isinstance(raw, dict) else _loose_json(raw)
+        cap = " ".join(str((obj or {}).get("photo_caption") or "").split())[:200]
+        if cap:
+            plan.caption = cap
+    return plan
+
+
+def _loose_json(raw: Any) -> dict[str, Any] | None:
+    try:
+        s = str(raw)
+        return json.loads(s[s.find("{"):s.rfind("}") + 1])
+    except ValueError:
+        return None
+
+
+def _parse_plan(raw: Any, limits: dict[str, Any] | None = None) -> Plan:
     """Parse + normalise a miner answer (dict or JSON string). Raises ValueError when it is not a usable plan."""
     lim = {**default_limits(), **(limits or {})}
     obj = raw
