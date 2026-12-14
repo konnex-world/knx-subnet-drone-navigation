@@ -100,6 +100,12 @@ MISSION_ACTIONS = """
 MISSION MODE. The operator gave a multi-step MISSION, not a one-off command. You get the mission text, a CHECKLIST
 (done / still to do), the photos already taken, the moves flown so far with their results and the last camera frames.
 Plan the NEXT move that advances the first unfinished checklist item. Extra actions you may use:
+  PREFERRED way to name a target for orbit / look_at: point at it in the CURRENT frame (the frame is 768x432, 90 degree
+  horizontal field of view): "target_u": <0..1 from the left edge>, "target_v": <0..1 from the top edge> = the middle of
+  the target building (not its roof edge), and "target_dist_m": <straight-line distance to that point in metres,
+  estimate it from the apparent size: a 20-storey tower is ~70 m tall, a block ~100 m long>. The system converts it to
+  metres using the camera tilt. Example: {"motion_kind": "orbit", "target_u": 0.6, "target_v": 0.4, "target_dist_m": 140,
+  "angle_deg": 90, "up_m": 0, "confidence": 0.7, "explain": "..."}. Use the metre fields below only when the target is not in the frame.
   {"motion_kind": "orbit", "center_forward_m": <m>, "center_right_m": <m>, "center_up_m": <m>, "angle_deg": <deg>, "up_m": <m>, "confidence": ..., "explain": ...}
       fly an ARC around a centre point given in the body frame at the start of the move: center_forward_m / center_right_m
       = where the middle of the target is horizontally (60 = 60 m straight ahead), center_up_m = its height relative to the
@@ -120,6 +126,8 @@ Mission rules:
 - In mission mode finish with "report", never with "exit".
 - One action per answer. Move around the target in steps, check the new frame, then photo. Do not take two
   photos of the same side. Do not repeat a move that was blocked or did not help: change the radius or the altitude.
+- Tall towers here reach 200 m. If an orbit was blocked, the next one must be 40+ m higher and/or have a bigger radius
+  (80-150 m is fine: a far oblique view of all four faces is what we want). Do not repeat a blocked orbit.
 - DENSE CITY: neighbouring towers block low orbits ("blocked by an obstacle" in the move result). Before an orbit CLIMB
   above the surrounding roofs (often 100-160 m), then orbit with center_up_m negative so the camera looks down at the
   target; the camera tilts by itself, so from high up the target stays in the frame. If an orbit was blocked: climb more

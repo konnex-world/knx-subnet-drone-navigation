@@ -78,3 +78,29 @@ def test_orbit_pitch_looks_down_at_a_centre_below():
     assert all(math.isclose(w["pitch"], -45, abs_tol=1.0) for w in wps)
     q = parse_plan({"motion_kind": "look_at", "target_forward_m": 0.0, "target_right_m": 30, "target_up_m": 30})
     assert math.isclose(waypoints(q, POSE)[0]["pitch"], 30, abs_tol=1.0)  # clamped
+
+
+def test_pixel_target_resolves_with_camera_tilt():
+    from template.organic.plan import resolve_px
+
+    p = parse_plan({"motion_kind": "orbit", "target_u": 0.5, "target_v": 0.5, "target_dist_m": 100, "angle_deg": 90})
+    resolve_px(p, {"pitch": 0.0})
+    assert math.isclose(p.center_forward_m, 100, abs_tol=0.1) and abs(p.center_right_m) < 0.1 and abs(p.center_up_m) < 0.1
+    p = parse_plan({"motion_kind": "look_at", "target_u": 0.5, "target_v": 0.5, "target_dist_m": 100})
+    resolve_px(p, {"pitch": -45.0})
+    assert math.isclose(p.center_up_m, -70.7, abs_tol=0.5) and math.isclose(p.center_forward_m, 70.7, abs_tol=0.5)
+    p = parse_plan({"motion_kind": "orbit", "target_u": 1.0, "target_v": 0.5, "target_dist_m": 100, "angle_deg": 90})
+    resolve_px(p, {"pitch": 0.0})
+    assert p.center_right_m > 60  # right edge of a 90 degree view = 45 degrees to the right
+    with pytest.raises(ValueError):
+        parse_plan({"motion_kind": "orbit", "target_u": 0.5, "target_v": 0.5, "angle_deg": 90})
+
+
+def test_pixel_plan_survives_the_miner_roundtrip():
+    from template.organic.plan import resolve_px
+
+    p = parse_plan({"motion_kind": "orbit", "target_u": 0.4, "target_v": 0.3, "target_dist_m": 120, "angle_deg": -90})
+    q = parse_plan(p.to_dict())
+    assert q.px == p.px and q.angle_deg == -90
+    resolve_px(q, {"pitch": -10})
+    assert "r=" in q.summary() and q.to_dict()["center_forward_m"] > 0

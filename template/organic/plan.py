@@ -93,6 +93,7 @@ class Plan:
     center_forward_m: float = 0.0  # orbit: centre / look_at: target, body frame at the start of the move
     center_right_m: float = 0.0
     center_up_m: float = 0.0  # height of the centre / target relative to the drone (negative = below): the camera tilts to it
+    px: tuple[float, float, float] | None = None  # (u, v, dist_m): target given as a point in the current frame (resolved with the pose)
     angle_deg: float = 0.0  # orbit: + = counter-clockwise seen from above (the drone slides to its right)
     caption: str = ""  # photo
     report_text: str = ""  # report
@@ -118,6 +119,9 @@ class Plan:
             return ", ".join(parts) or "hover"
         if self.kind == "discrete":
             return " ".join(ACTION_LABELS_DRONE_NAV.get(a, str(a)) for a in self.actions) or "hover"
+        if self.px is not None and self.kind in ("orbit", "look_at"):
+            return (f"{'orbit ' + format(abs(self.angle_deg), '.0f') + '° ' + ('counter-clockwise' if self.angle_deg > 0 else 'clockwise') if self.kind == 'orbit' else 'look at'}"
+                    f" the target at ({self.px[0]:.2f}, {self.px[1]:.2f}) of the frame, {self.px[2]:.0f} m away")
         if self.kind == "orbit":
             r = math.hypot(self.center_forward_m, self.center_right_m)
             s = f"orbit {abs(self.angle_deg):.0f}° {'counter-clockwise' if self.angle_deg > 0 else 'clockwise'} at r={r:.0f} m"
@@ -143,10 +147,14 @@ class Plan:
                      yaw_deg=round(self.yaw_deg, 1))
         if self.kind == "discrete":
             d["actions"] = list(self.actions)
-        if self.kind == "orbit":
+        if self.px is not None:
+            d.update(target_u=self.px[0], target_v=self.px[1], target_dist_m=self.px[2])
+            if self.kind == "orbit":
+                d.update(angle_deg=round(self.angle_deg, 1), up_m=round(self.up_m, 2))
+        elif self.kind == "orbit":
             d.update(center_forward_m=round(self.center_forward_m, 2), center_right_m=round(self.center_right_m, 2),
                      center_up_m=round(self.center_up_m, 1), angle_deg=round(self.angle_deg, 1), up_m=round(self.up_m, 2))
-        if self.kind == "look_at":
+        if self.kind == "look_at" and self.px is None:
             d.update(target_forward_m=round(self.center_forward_m, 2), target_right_m=round(self.center_right_m, 2),
                      target_up_m=round(self.center_up_m, 1))
         if self.kind == "photo":
@@ -258,6 +266,21 @@ def parse_plan(raw: Any, limits: dict[str, Any] | None = None) -> Plan:
         if not acts:
             raise ValueError("discrete plan has no motion")
         return Plan("discrete", actions=acts, photo=photo, confidence=conf, explain=explain, notes=notes)
+    if kind in ("orbit", "look_at") and obj.get("target_u") is not None and obj.get("target_v") is not None:
+        u, v = _num(obj.get("target_u"), 0.5), _num(obj.get("target_v"), 0.5)
+        dist = _num(obj.get("target_dist_m", obj.get("dist_m")), 0.0)
+        if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+            raise ValueError("target_u / target_v are fractions of the frame, 0..1 (0,0 = top-left)")
+        if dist < 3.0:
+            raise ValueError("target_dist_m (straight-line distance to the target, metres) is required with target_u / target_v")
+        p = Plan(kind, confidence=conf, explain=explain, notes=notes)
+        p.px = (u, v, min(dist, 600.0))
+        if kind == "orbit":
+            p.angle_deg = _clamp(_num(obj.get("angle_deg"), 90.0), float(lim["max_orbit_deg"]), "angle_deg", notes)
+            if abs(p.angle_deg) < 5.0:
+                raise ValueError("orbit: angle_deg must be at least 5 degrees")
+            p.up_m = _clamp(_num(obj.get("up_m")), float(lim["max_up_m"]), "up_m", notes)
+        return p
     if kind == "orbit":
         cf = _num(obj.get("center_forward_m"))
         cr = _num(obj.get("center_right_m"))
@@ -313,6 +336,41 @@ def body_to_world(forward_m: float, right_m: float, yaw_rad: float) -> tuple[flo
     """Body (forward, right) -> world (dx, dy) for the dashboard convention: forward = (cos, sin)(yaw), right = (sin, -cos)."""
     c, s = math.cos(yaw_rad), math.sin(yaw_rad)
     return forward_m * c + right_m * s, forward_m * s - right_m * c
+
+
+HFOV_DEG = _f("ORGANIC_HFOV_DEG", 90.0)
+ASPECT = _f("ORGANIC_ASPECT", 16 / 9)
+
+
+def resolve_px(plan: Plan, pose: dict[str, Any] | None, limits: dict[str, Any] | None = None) -> Plan:
+    """A target given as a point of the current frame (u, v, distance) -> body-frame centre / target of the plan.
+
+    Camera: horizontal FOV HFOV_DEG, tilted by pose['pitch'] (degrees, negative = looking down). Ray through the pixel,
+    scaled to the straight-line distance, expressed as forward / right / up of the drone body."""
+    if plan.px is None:
+        return plan
+    lim = {**default_limits(), **(limits or {})}
+    u, v, dist = plan.px
+    pitch = math.radians(float((pose or {}).get("pitch") if (pose or {}).get("pitch") is not None else -6.0))
+    tx = math.tan(math.radians(HFOV_DEG) / 2)
+    ty = tx / ASPECT
+    cx, cy = (u - 0.5) * 2 * tx, (0.5 - v) * 2 * ty  # right / up components of the ray in camera axes
+    # camera axes in the body frame: forward (cos p, 0, sin p), up (-sin p, 0, cos p), right (0, 1, 0)
+    fwd = math.cos(pitch) - cy * math.sin(pitch)
+    up = math.sin(pitch) + cy * math.cos(pitch)
+    n = math.sqrt(fwd * fwd + cx * cx + up * up)
+    plan.center_forward_m, plan.center_right_m, plan.center_up_m = (dist * fwd / n, dist * cx / n, dist * up / n)
+    plan.px = None
+    if plan.kind == "orbit":
+        r = math.hypot(plan.center_forward_m, plan.center_right_m)
+        if r < float(lim["min_orbit_r_m"]) or r > float(lim["max_orbit_r_m"]):
+            tgt = min(max(r, float(lim["min_orbit_r_m"])), float(lim["max_orbit_r_m"]))
+            plan.notes.append(f"orbit radius clamped {r:.0f}->{tgt:.0f}")
+            k = tgt / max(r, 1e-6)
+            plan.center_forward_m, plan.center_right_m = plan.center_forward_m * k, plan.center_right_m * k
+    elif math.hypot(plan.center_forward_m, plan.center_right_m) < 1.0:
+        raise ValueError("look_at: the target must be at least 1 m away horizontally")
+    return plan
 
 
 def camera_pitch(horizontal_m: float, dz_m: float) -> float:

@@ -38,7 +38,7 @@ import bittensor as bt
 from fastapi import FastAPI, HTTPException, Request
 
 from template.organic import llm
-from template.organic.plan import MISSION_ONLY_KINDS, MOTION_KINDS, PROTOCOL, default_limits, hard_safety, parse_plan, waypoints
+from template.organic.plan import MISSION_ONLY_KINDS, MOTION_KINDS, PROTOCOL, default_limits, hard_safety, parse_plan, resolve_px, waypoints
 from template.protocol import DroneMacroSynapse
 
 _BIND_LOCAL = {"0.0.0.0", "::", "[::]", "127.0.0.1", ""}
@@ -195,6 +195,7 @@ class OrganicService:
                     plan = parse_plan(getattr(r, "plan_json", None) or "", limits)
                     if plan.kind in MISSION_ONLY_KINDS and not mission:
                         raise ValueError(f"{plan.kind} is only available in mission mode")
+                    plan = resolve_px(plan, pose, limits)
                     row["plan"] = plan.to_dict()
                     row["_plan"] = plan
                     row["confidence"] = plan.confidence
