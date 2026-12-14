@@ -9,8 +9,8 @@ A miner answers one organic step with ONE plan (JSON in ``DroneMacroSynapse.plan
     {"motion_kind": "send_to_user", "user_message": "I count 3 cranes", "explain": "..."}
 
 Mission mode (konnex/051, multi-step missions with a checklist and a photo report) adds:
-    {"motion_kind": "orbit", "center_forward_m": 60, "center_right_m": 0, "angle_deg": 90, "up_m": 0, ...}
-    {"motion_kind": "look_at", "target_forward_m": 80, "target_right_m": -20, ...}
+    {"motion_kind": "orbit", "center_forward_m": 60, "center_right_m": 0, "center_up_m": -40, "angle_deg": 90, ...}
+    {"motion_kind": "look_at", "target_forward_m": 80, "target_right_m": -20, "target_up_m": -30, ...}
     {"motion_kind": "photo", "caption": "north facade of the green-dome building", ...}
     {"motion_kind": "report", "report_text": "all four sides photographed, back at the start", ...}
 
@@ -92,6 +92,7 @@ class Plan:
     photo: bool = False
     center_forward_m: float = 0.0  # orbit: centre / look_at: target, body frame at the start of the move
     center_right_m: float = 0.0
+    center_up_m: float = 0.0  # height of the centre / target relative to the drone (negative = below): the camera tilts to it
     angle_deg: float = 0.0  # orbit: + = counter-clockwise seen from above (the drone slides to its right)
     caption: str = ""  # photo
     report_text: str = ""  # report
@@ -120,6 +121,8 @@ class Plan:
         if self.kind == "orbit":
             r = math.hypot(self.center_forward_m, self.center_right_m)
             s = f"orbit {abs(self.angle_deg):.0f}° {'counter-clockwise' if self.angle_deg > 0 else 'clockwise'} at r={r:.0f} m"
+            if abs(self.center_up_m) >= 1:
+                s += f", centre {abs(self.center_up_m):.0f} m {'above' if self.center_up_m > 0 else 'below'}"
             return s + (f", {'up' if self.up_m > 0 else 'down'} {abs(self.up_m):.0f} m" if abs(self.up_m) >= 0.5 else "")
         if self.kind == "look_at":
             return f"look at the point {self.center_forward_m:.0f} m ahead, {abs(self.center_right_m):.0f} m " \
@@ -142,9 +145,10 @@ class Plan:
             d["actions"] = list(self.actions)
         if self.kind == "orbit":
             d.update(center_forward_m=round(self.center_forward_m, 2), center_right_m=round(self.center_right_m, 2),
-                     angle_deg=round(self.angle_deg, 1), up_m=round(self.up_m, 2))
+                     center_up_m=round(self.center_up_m, 1), angle_deg=round(self.angle_deg, 1), up_m=round(self.up_m, 2))
         if self.kind == "look_at":
-            d.update(target_forward_m=round(self.center_forward_m, 2), target_right_m=round(self.center_right_m, 2))
+            d.update(target_forward_m=round(self.center_forward_m, 2), target_right_m=round(self.center_right_m, 2),
+                     target_up_m=round(self.center_up_m, 1))
         if self.kind == "photo":
             d["caption"] = self.caption[:200]
         if self.kind == "report":
@@ -269,6 +273,7 @@ def parse_plan(raw: Any, limits: dict[str, Any] | None = None) -> Plan:
             raise ValueError("orbit: angle_deg must be at least 5 degrees")
         p = Plan("orbit", confidence=conf, explain=explain, notes=notes)
         p.center_forward_m, p.center_right_m, p.angle_deg = cf, cr, ang
+        p.center_up_m = _clamp(_num(obj.get("center_up_m")), 300.0, "center_up_m", notes)
         p.up_m = _clamp(_num(obj.get("up_m")), float(lim["max_up_m"]), "up_m", notes)
         return p
     if kind == "look_at":
@@ -278,7 +283,8 @@ def parse_plan(raw: Any, limits: dict[str, Any] | None = None) -> Plan:
             raise ValueError("look_at: the target must be at least 1 m away")
         p = Plan("look_at", confidence=conf, explain=explain, notes=notes)
         p.center_forward_m, p.center_right_m = tf, tr
-        if abs(_look_yaw_deg(p)) < 1.0:
+        p.center_up_m = _clamp(_num(obj.get("target_up_m", obj.get("center_up_m"))), 300.0, "target_up_m", notes)
+        if abs(_look_yaw_deg(p)) < 1.0 and abs(p.center_up_m) < 2.0:
             raise ValueError("look_at: already facing the target (use another action)")
         return p
     if kind == "photo":
@@ -309,6 +315,11 @@ def body_to_world(forward_m: float, right_m: float, yaw_rad: float) -> tuple[flo
     return forward_m * c + right_m * s, forward_m * s - right_m * c
 
 
+def camera_pitch(horizontal_m: float, dz_m: float) -> float:
+    """Camera tilt (degrees, negative = looking down) that puts a point dz_m above the drone, horizontal_m away, in the centre."""
+    return max(-80.0, min(30.0, math.degrees(math.atan2(dz_m, max(horizontal_m, 1.0)))))
+
+
 def _look_yaw_deg(plan: Plan) -> float:
     """look_at: how far to turn (degrees, + = left) so that the target in the body frame is straight ahead."""
     return math.degrees(math.atan2(-plan.center_right_m, plan.center_forward_m))
@@ -327,7 +338,9 @@ def orbit_waypoints(plan: Plan, pose: dict[str, float]) -> list[dict[str, float]
     for k in range(1, n + 1):
         a = a0 + sign * math.radians(abs(plan.angle_deg)) * k / n
         px, py = cx + r * math.cos(a), cy + r * math.sin(a)
-        out.append({"x": px, "y": py, "z": z + plan.up_m * k / n, "yaw": math.atan2(cy - py, cx - px)})
+        pz = z + plan.up_m * k / n
+        out.append({"x": px, "y": py, "z": pz, "yaw": math.atan2(cy - py, cx - px),
+                    "pitch": camera_pitch(r, z + plan.center_up_m - pz)})
     return out
 
 
@@ -341,7 +354,8 @@ def waypoints(plan: Plan, pose: dict[str, float]) -> list[dict[str, float]]:
     elif plan.kind == "orbit":
         out = orbit_waypoints(plan, pose)
     elif plan.kind == "look_at":
-        out.append({"x": x, "y": y, "z": z, "yaw": yaw + math.radians(_look_yaw_deg(plan))})
+        out.append({"x": x, "y": y, "z": z, "yaw": yaw + math.radians(_look_yaw_deg(plan)),
+                    "pitch": camera_pitch(math.hypot(plan.center_forward_m, plan.center_right_m), plan.center_up_m)})
     elif plan.kind == "discrete":
         for a in plan.actions:
             f, r, u, yd = DISCRETE_STEP[a]

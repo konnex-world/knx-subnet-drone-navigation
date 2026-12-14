@@ -153,7 +153,8 @@ class OrganicService:
                                      "required": bool(c.get("required", True)), "done": bool(c.get("done")),
                                      "final": bool(c.get("final"))}
                                     for c in (mission.get("checklist") or []) if isinstance(c, dict)][:12]
-            mission["photos"] = [{"n": p.get("n"), "caption": str(p.get("caption") or "")[:200], "step": p.get("step")}
+            mission["photos"] = [{"n": p.get("n"), "caption": str(p.get("caption") or "")[:200], "step": p.get("step"),
+                                  "pose": p.get("pose") if isinstance(p.get("pose"), dict) else None}
                                  for p in (mission.get("photos") or []) if isinstance(p, dict)][-12:]
         keep = 14 if mission else 10
         syn = DroneMacroSynapse(

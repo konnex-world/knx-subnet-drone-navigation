@@ -90,7 +90,9 @@ def _history_text(history: list[dict[str, Any]] | None, keep: int = 8) -> str:
     for i, h in enumerate(history[-keep:], base + 1):
         lines.append(f"  {i}. {h.get('summary') or h.get('motion_kind')}"
                      + (f" — {str(h.get('explain'))[:120]}" if h.get("explain") else "")
-                     + (f" [RESULT: {str(h.get('result'))[:120]}]" if h.get("result") else ""))
+                     + (f" [RESULT: {str(h.get('result'))[:120]}]" if h.get("result") else "")
+                     + (f" -> pose x {h['pose_after']['x']:.0f}, y {h['pose_after']['y']:.0f}, alt {h['pose_after']['z']:.0f} m, "
+                        f"heading {math.degrees(h['pose_after']['yaw']):.0f} deg" if isinstance(h.get("pose_after"), dict) else ""))
     return "\n".join(lines)
 
 
@@ -98,13 +100,16 @@ MISSION_ACTIONS = """
 MISSION MODE. The operator gave a multi-step MISSION, not a one-off command. You get the mission text, a CHECKLIST
 (done / still to do), the photos already taken, the moves flown so far with their results and the last camera frames.
 Plan the NEXT move that advances the first unfinished checklist item. Extra actions you may use:
-  {"motion_kind": "orbit", "center_forward_m": <m>, "center_right_m": <m>, "angle_deg": <deg>, "up_m": <m>, "confidence": ..., "explain": ...}
-      fly an ARC around a centre point given in the body frame at the start of the move (centre 60 m ahead = the
-      middle of the building you are circling). The camera stays on the centre. angle_deg > 0: counter-clockwise seen
-      from above (the drone slides to its RIGHT while looking at the centre), < 0: clockwise (slides LEFT). Max 180 per move.
-      Radius = distance to the centre: pick it larger than the building's half-size plus a margin (30-80 m for a
-      tower); 90 degrees per move is a good step, so a full circle is four moves with a photo after each.
-  {"motion_kind": "look_at", "target_forward_m": <m>, "target_right_m": <m>, ...}   turn in place towards a point
+  {"motion_kind": "orbit", "center_forward_m": <m>, "center_right_m": <m>, "center_up_m": <m>, "angle_deg": <deg>, "up_m": <m>, "confidence": ..., "explain": ...}
+      fly an ARC around a centre point given in the body frame at the start of the move: center_forward_m / center_right_m
+      = where the middle of the target is horizontally (60 = 60 m straight ahead), center_up_m = its height relative to the
+      drone (NEGATIVE when the target is below you, e.g. -40). The camera tilts automatically so the centre stays in the
+      middle of the frame (it looks down at the target when center_up_m < 0). angle_deg > 0: counter-clockwise seen from
+      above (the drone slides to its RIGHT while looking at the centre), < 0: clockwise (slides LEFT). Max 180 per move.
+      Radius = horizontal distance to the centre: larger than the building's half-size plus a margin (50-90 m for a big
+      building); 90 degrees per move is a good step, so a full circle is four moves with a photo after each.
+  {"motion_kind": "look_at", "target_forward_m": <m>, "target_right_m": <m>, "target_up_m": <m>, ...}
+      turn in place AND tilt the camera towards a point (same convention, target_up_m negative = below you)
   {"motion_kind": "photo", "caption": "<what is in the frame, which side/angle>", "confidence": ..., "explain": ...}
       take a photo of the CURRENT view (no movement). Make it only when the target is clearly in the frame; the caption
       is the evidence: name the object and the side or angle ("south facade of the green-dome building").
@@ -115,8 +120,18 @@ Mission rules:
 - In mission mode finish with "report", never with "exit".
 - One action per answer. Move around the target in steps, check the new frame, then photo. Do not take two
   photos of the same side. Do not repeat a move that was blocked or did not help: change the radius or the altitude.
-- Altitude: stay level with or above the upper part of the building while circling, so the facade fills the frame.
-- If the checklist asks to come back, fly back towards the start point shown in the mission block.
+- DENSE CITY: neighbouring towers block low orbits ("blocked by an obstacle" in the move result). Before an orbit CLIMB
+  above the surrounding roofs (often 100-160 m), then orbit with center_up_m negative so the camera looks down at the
+  target; the camera tilts by itself, so from high up the target stays in the frame. If an orbit was blocked: climb more
+  and/or increase the radius, do not repeat it unchanged.
+- Before the first orbit put the target in the middle of the frame (yaw / look_at) and estimate its horizontal distance
+  d and its depth below you; use center_forward_m = d, center_right_m = 0. After each orbit move check the target is
+  still centred; correct with look_at before the photo.
+- NEVER spin around blindly: the target is where you last saw it. Use the move list: every move shows your pose after it
+  (x, y, altitude, heading); the photo list shows where each photo was taken. To find the target again, fly back towards
+  the pose of your last good view.
+- If the checklist asks to come back, fly back towards the start point shown in the mission block (its x, y, altitude and
+  the distance to it are given; compute the forward / right components from your heading).
 - Compass sides (north/east/south/west) are relative to the heading at the START of the mission: north = the direction
   the drone faced when the mission began; name the side you are on from the orbit angle already flown."""
 
@@ -166,7 +181,11 @@ def checklist_text(mission: dict[str, Any] | None) -> str:
 
 def photos_text(mission: dict[str, Any] | None) -> str:
     ph = (mission or {}).get("photos") or []
-    return "\n".join(f"  #{p.get('n')} (move {p.get('step')}): {p.get('caption')}" for p in ph) or "  (none yet)"
+    def at(p):
+        q = p.get("pose")
+        return (f" [taken at x {q['x']:.0f}, y {q['y']:.0f}, alt {q['z']:.0f} m, heading {math.degrees(q['yaw']):.0f} deg]"
+                if isinstance(q, dict) and all(k in q for k in ("x", "y", "z", "yaw")) else "")
+    return "\n".join(f"  #{p.get('n')} (move {p.get('step')}): {p.get('caption')}{at(p)}" for p in ph) or "  (none yet)"
 
 
 def mission_block(mission: dict[str, Any], pose: dict[str, Any] | None) -> str:
@@ -176,7 +195,17 @@ def mission_block(mission: dict[str, Any], pose: dict[str, Any] | None) -> str:
         lines.append(f"Start point of the mission: x {float(sp.get('x', 0)):.0f}, y {float(sp.get('y', 0)):.0f}, "
                      f"altitude {float(sp.get('z', 0)):.0f} m, heading {math.degrees(float(sp.get('yaw', 0))):.0f} deg.")
     if pose and mission.get("distance_from_start_m") is not None:
+        rel = math.degrees(float(pose.get("yaw", 0)) - float(sp.get("yaw", 0))) if sp else 0.0
+        rel = (rel + 180.0) % 360.0 - 180.0  # + = turned left from the start heading
+        face = min((("north", 0.0), ("west", 90.0), ("south", 180.0), ("south", -180.0), ("east", -90.0)),
+                   key=lambda t: abs(rel - t[1]))[0]
+        side = {"north": "south", "south": "north", "east": "west", "west": "east"}[face]  # the face turned towards you
+        tilt = pose.get("pitch")
         lines.append(f"Now: x {float(pose.get('x', 0)):.0f}, y {float(pose.get('y', 0)):.0f}, altitude "
+                     f"{float(pose.get('z', 0)):.0f} m, heading {math.degrees(float(pose.get('yaw', 0))):.0f} deg "
+                     f"(facing {face}, north = the start heading; so you see the {side} face of a building from here), camera tilt {float(tilt):.0f} deg; "
+                     f"{float(mission['distance_from_start_m']):.0f} m from the start point." if tilt is not None else
+                     f"Now: x {float(pose.get('x', 0)):.0f}, y {float(pose.get('y', 0)):.0f}, altitude "
                      f"{float(pose.get('z', 0)):.0f} m, heading {math.degrees(float(pose.get('yaw', 0))):.0f} deg; "
                      f"{float(mission['distance_from_start_m']):.0f} m from the start point.")
     return "\n".join(lines)

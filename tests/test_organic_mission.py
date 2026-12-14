@@ -70,3 +70,11 @@ def test_roundtrip_through_to_dict():
         p = parse_plan(raw)
         q = parse_plan(p.to_dict())
         assert q.kind == p.kind and q.summary() == p.summary()
+
+
+def test_orbit_pitch_looks_down_at_a_centre_below():
+    p = parse_plan({"motion_kind": "orbit", "center_forward_m": 60, "center_right_m": 0, "center_up_m": -60, "angle_deg": 90})
+    wps = waypoints(p, POSE)
+    assert all(math.isclose(w["pitch"], -45, abs_tol=1.0) for w in wps)
+    q = parse_plan({"motion_kind": "look_at", "target_forward_m": 0.0, "target_right_m": 30, "target_up_m": 30})
+    assert math.isclose(waypoints(q, POSE)[0]["pitch"], 30, abs_tol=1.0)  # clamped
